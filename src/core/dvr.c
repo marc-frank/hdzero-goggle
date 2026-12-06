@@ -104,15 +104,24 @@ static bool dvr_can_repair_breakup(video_resolution_t fmt) {
 // dvr_update_vi_conf() and before REC_STOP_LIVE, with link_video = true only while the
 // HDZero receiver is the video source. (dvr_update_vi_conf() alone leaves the repair off.)
 //
-// With "Record OSD" on, the picture the recorder gets already contains the OSD. The record
-// program is told so (repair_osd), finds the OSD in the frame buffer and repairs around it.
+// While the repair is on, the picture the recorder gets has no OSD, whatever "Record OSD"
+// says: an OSD digit that changes would look like breakup. The FPGA then lays the OSD over
+// the screens only. When the repair goes off, "Record OSD" applies again; the menu and HDMI in
+// set the register their own way (Display_UI_init, Source_HDMI_in), and keep what they set.
 void dvr_update_repair_conf(bool link_video) {
+    static bool osd_held_back = false;
     bool on = g_setting.record.repair_breakup && link_video && dvr_can_repair_breakup(CAM_MODE);
-    int osd = g_setting.record.osd ? 1 : 0;
+
+    if (on) {
+        Display_Osd(false);
+        osd_held_back = true;
+    } else if (osd_held_back) {
+        if (g_hw_stat.source_mode == SOURCE_MODE_HDZERO || g_hw_stat.source_mode == SOURCE_MODE_AV)
+            Display_Osd(g_setting.record.osd);
+        osd_held_back = false;
+    }
 
     pthread_mutex_lock(&dvr_mutex);
-    if (ini_getl("vi", "repair_osd", -1, REC_CONF) != osd)
-        ini_putl("vi", "repair_osd", osd, REC_CONF);
     dvr_put_repair_conf(on);
     pthread_mutex_unlock(&dvr_mutex);
     sync();

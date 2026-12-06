@@ -25,8 +25,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <linux/fb.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -150,7 +148,11 @@ static void* vi2venc_frameProc(void *arg)
  * Normally each encoder (DVR, WiFi stream) has its own video input channel bound straight to
  * it. With repair on, the encoders are fed by the repair pump instead: one thread fetches each
  * frame from one input channel, repairs it in place once (see breakup.h), and sends it to
- * every encoder.
+ * every encoder. The repair compares each frame with the one before, as repaired, so that one
+ * is held back until then: the encoders get every frame one frame later than without repair.
+ *
+ * The picture has no OSD while the repair is on (the menu program sees to that): a digit that
+ * changes would look like breakup. The OSD stays on the screens.
  *
  * All input channels hand out the same buffers, so a frame cannot be repaired for one encoder
  * and left alone for another. Repair is therefore on for every encoder that runs, or for none:
@@ -163,12 +165,16 @@ static void* vi2venc_frameProc(void *arg)
  */
 #define REPAIR_MAX_SINKS    2
 #define REPAIR_MAX_HELD     8       // the input has 7 buffers: no more frames than that can be out
-#define REPAIR_MAX_OUT      3       // frames one encoder may hold at once; it gets the next when it returns one
+#define REPAIR_MAX_OUT      2       // frames one encoder may hold at once; it gets the next when it returns one
+                                    // (one to encode, one queued. The input lets at most 5 of its 7 buffers out:
+                                    // with both encoders holding two and the frame waiting, it skips frames
+                                    // until one comes back)
 #define REPAIR_FRAME_LATE   2500    // ms; an encoder that keeps a frame this long is worth a line in the log
-#define REPAIR_SHARE        60      // percent of the time between two frames the repair may use
+#define REPAIR_SHARE        50      // percent of the time between two frames the repair may use
 #define REPAIR_PAUSE        5       // seconds without repair once it has been too slow
 #define REPAIR_PAUSE_MAX    60
 #define REPAIR_LOG_FRAMES   600
+#define REPAIR_PENDING_MAX  100     // ms a repaired frame waits for the next before it is sent anyway
 
 // [vi] repair_debug in record.conf, for a first test on a device
 #define REPAIR_DEBUG_TINT   1       // repaired blocks are tinted, so a recording shows where and that writes arrive
@@ -215,7 +221,6 @@ static struct
     bool        running;
     bool        bExit;
     int         debug;
-    bool        osd;        // [vi] repair_osd: the frames carry the OSD
     VI_DEV      viDev;
     VI_CHN      viChn;
     RepairSink_t sinks[REPAIR_MAX_SINKS];
@@ -316,7 +321,8 @@ static int repairPump_giveBack(bool force)
 /*
  * The encoders that take the next frame: attached, not being stopped, and holding fewer than
  * REPAIR_MAX_OUT frames. One that is behind (or stuck) misses frames until it returns one, and
- * ties up only that many of the input's buffers; the other encoder is not held up by it.
+ * ties up only that many of the input's buffers; the other encoder is not blocked by it (but
+ * may miss frames too while the input is short of buffers).
  * Call with repairPump.lock held. Returns how many; `out` gets one bit per sink.
  */
 static int repairPump_takers(VENC_CHN* chns, unsigned* out)
@@ -342,154 +348,18 @@ static int repairPump_takers(VENC_CHN* chns, unsigned* out)
     return nb;
 }
 
-/*
- * The OSD. The menu program draws it into the frame buffer, where one colour means "nothing
- * here" (style_osd in src/ui/ui_style.c); the FPGA lays every other pixel over the video and,
- * with "Record OSD" on, also over the picture the recorder gets. A digit that changes looks
- * like breakup, so the repair is told where the OSD is, pixel by pixel, and works around it
- * (see breakup.h).
- *
- * The frame buffer is read the way the menu program writes it (src/ui/ui_porting.c): four
- * bytes per pixel, rows of the picture's width, from the start of the memory. A part of it is
- * read with every frame. A pixel stays marked for a while after the OSD has left it, because
- * digits come back to the same places, and the marked area is one pixel wider than the OSD.
- */
-#define REPAIR_OSD_DEV      "/dev/fb0"
-#define REPAIR_OSD_EMPTY    0x7f7f7f
-#define REPAIR_OSD_SLICES   8       // frames it takes to read the whole frame buffer once
-#define REPAIR_OSD_MEMORY   16      // times it is read before places the OSD has left are forgotten
-
-typedef struct
-{
-    int         fd;
-    uint8_t*    mem;            // the frame buffer, mapped; NULL = not open
-    size_t      length;
-    unsigned    width, height;  // of the picture
-    uint8_t*    seen[2];        // one bit per pixel: where the OSD has been lately, and in the stretch before
-    uint8_t*    rows;           // one bit per pixel: what the repair is told
-    int         nextRow;
-    int         passes;
-} RepairOsd_t;
-
-static void repairOsd_close(RepairOsd_t* osd)
-{
-    if( osd->mem != NULL ) {
-        munmap(osd->mem, osd->length);
-    }
-    if( osd->fd >= 0 ) {
-        close(osd->fd);
-    }
-    free(osd->seen[0]);
-    free(osd->seen[1]);
-    free(osd->rows);
-    memset(osd, 0, sizeof(*osd));
-    osd->fd = -1;
-}
-
-/* Map the frame buffer, if it can hold a picture of this size. */
-static bool repairOsd_open(RepairOsd_t* osd, unsigned width, unsigned height)
-{
-    struct fb_var_screeninfo var;
-    struct fb_fix_screeninfo fix;
-    size_t bitmap = (size_t)(width / 8) * height;
-
-    repairOsd_close(osd);
-    osd->fd = open(REPAIR_OSD_DEV, O_RDONLY | O_CLOEXEC);
-    if( osd->fd < 0 || ioctl(osd->fd, FBIOGET_VSCREENINFO, &var) != 0 || ioctl(osd->fd, FBIOGET_FSCREENINFO, &fix) != 0 ) {
-        LOGE("breakup repair: cannot read " REPAIR_OSD_DEV " (%s)", strerror(errno));
-        repairOsd_close(osd);
-        return false;
-    }
-    LOGD("breakup repair: frame buffer %ux%u, %u bits, line %u bytes, %u bytes in all",
-         var.xres, var.yres, var.bits_per_pixel, fix.line_length, fix.smem_len);
-    if( var.bits_per_pixel != 32 || fix.smem_len < (size_t)width * height * 4 ) {
-        LOGE("breakup repair: the frame buffer cannot hold a %ux%u OSD", width, height);
-        repairOsd_close(osd);
-        return false;
-    }
-    osd->length = fix.smem_len;
-    osd->mem = mmap(NULL, osd->length, PROT_READ, MAP_SHARED, osd->fd, 0);
-    if( osd->mem == MAP_FAILED ) {
-        LOGE("breakup repair: cannot map " REPAIR_OSD_DEV " (%s)", strerror(errno));
-        osd->mem = NULL;
-        repairOsd_close(osd);
-        return false;
-    }
-    osd->width = width;
-    osd->height = height;
-    osd->seen[0] = calloc(1, bitmap);
-    osd->seen[1] = calloc(1, bitmap);
-    osd->rows = calloc(1, bitmap);
-    if( osd->seen[0] == NULL || osd->seen[1] == NULL || osd->rows == NULL ) {
-        repairOsd_close(osd);
-        return false;
-    }
-    return true;
-}
-
-/* Read the next `count` rows of the frame buffer and tell the repair where the OSD is in them. */
-static void repairOsd_read(RepairOsd_t* osd, bk_state* state, int count)
-{
-    int cols = (int)osd->width / 8, height = (int)osd->height, first = osd->nextRow, y, c, k;
-    uint8_t merged[BK_OVERLAY_MAX_BYTES];
-
-    if( osd->mem == NULL || cols > BK_OVERLAY_MAX_BYTES ) {
-        return;
-    }
-    if( first + count > height ) {
-        count = height - first;
-    }
-    for( y = first; y < first + count; y++ ) {
-        uint8_t* now = osd->rows + (size_t)y * cols;
-        uint8_t* seen = osd->seen[0] + (size_t)y * cols;
-        bk_bits_from_bgrx(osd->mem + (size_t)y * osd->width * 4, (int)osd->width, REPAIR_OSD_EMPTY, now);
-        for( c = 0; c < cols; c++ ) {
-            seen[c] |= now[c];
-        }
-    }
-    // one pixel wider all round: the row above and below, then the pixel to the left and right
-    for( y = first; y < first + count; y++ ) {
-        uint8_t* out = osd->rows + (size_t)y * cols;
-        memset(merged, 0, (size_t)cols);
-        for( k = (y > 0 ? y - 1 : y); k <= y + 1 && k < height; k++ ) {
-            const uint8_t* a = osd->seen[0] + (size_t)k * cols;
-            const uint8_t* b = osd->seen[1] + (size_t)k * cols;
-            for( c = 0; c < cols; c++ ) {
-                merged[c] |= a[c] | b[c];
-            }
-        }
-        for( c = 0; c < cols; c++ ) {
-            unsigned m = merged[c];
-            unsigned fromLeft = c > 0 ? (unsigned)(merged[c - 1] & 1) << 7 : 0;
-            unsigned fromRight = c + 1 < cols ? (unsigned)merged[c + 1] >> 7 : 0;
-            out[c] = (uint8_t)(m | m << 1 | m >> 1 | fromLeft | fromRight);
-        }
-    }
-    bk_overlay_rows(state, first, count, osd->rows + (size_t)first * cols);
-
-    osd->nextRow = first + count;
-    if( osd->nextRow >= height ) {
-        osd->nextRow = 0;
-        if( ++osd->passes % REPAIR_OSD_MEMORY == 0 ) {
-            uint8_t* older = osd->seen[1];
-            osd->seen[1] = osd->seen[0];
-            osd->seen[0] = older;
-            memset(older, 0, (size_t)cols * height);
-        }
-    }
-}
-
 /* What the pump thread knows about the picture and about how the repair is doing. */
 typedef struct
 {
     bk_state*   state;
     uint8_t*    flags;          // per block: repaired in this frame (only kept for REPAIR_DEBUG_TINT)
+    uint8_t*    pendingFlags;   // the same for the frame waiting in `pending`
+    bool        tintNew;        // this frame has repaired blocks to tint, once it has served as the past
+    bool        pendingTint;    // the frame waiting has them: pendingFlags says where
     bool        disabled;       // this picture cannot be repaired: frames pass through
-    bool        restart;        // the frame before this one was not seen: forget the past
+    bool        restart;        // the frame before this one was not repaired: there is no past to compare with
     bool        noAddress;      // frames came without addresses, and the log says so
     int         debug;
-    bool        osdInPicture;   // the frames carry the OSD: it has to be found and worked around
-    RepairOsd_t osd;
     unsigned    width, height;
     int         ionFd;
     uint64_t    lastPts;
@@ -502,7 +372,38 @@ typedef struct
     int         pauseSeconds;   // how long the next pause is
     unsigned    frames, repaired, passed, dropped, limited;     // since the last log line
     int64_t     usSum, usWorst;
+
+    // The frame repaired last waits here until the next one has been repaired: it is that
+    // one's past (see breakup.h), so it must not change, or go back to the input, before.
+    // Then it goes to the encoders. This holds every frame back by one.
+    bool        havePending;
+    bool        pendingCached;  // the CPU has read or written it: its cache lines must go before it is sent
+    VIDEO_FRAME_INFO_S pending;
+    int64_t     pendingSince;   // us
 } RepairJob_t;
+
+/*
+ * Write a frame's cache lines out to memory and drop them. Capture buffers are mapped cached:
+ * without this the encoder could miss part of a repair, and once the buffer has gone back to
+ * the input, stale lines could be read in place of the next picture captured into it.
+ */
+static bool repairJob_flush(RepairJob_t* job, const VIDEO_FRAME_S* f)
+{
+    RepairIonRange_t luma, chroma;
+
+    luma.start = (long)f->mpVirAddr[0];
+    luma.end = luma.start + (long)(f->mWidth * f->mHeight);
+    chroma.start = (long)f->mpVirAddr[1];
+    chroma.end = chroma.start + (long)(f->mWidth * f->mHeight / 2);
+    if( ioctl(job->ionFd, REPAIR_ION_FLUSH_RANGE, &luma) == 0 && ioctl(job->ionFd, REPAIR_ION_FLUSH_RANGE, &chroma) == 0 ) {
+        return true;
+    }
+    if( !job->disabled ) {
+        LOGE("breakup repair: cache flush failed (%s), repair is off", strerror(errno));
+        job->disabled = true;
+    }
+    return false;
+}
 
 /* Is this a picture the repair can work on? Called for the first frame and when the size changes. */
 static void repairJob_setup(RepairJob_t* job, const VIDEO_FRAME_S* f)
@@ -512,10 +413,13 @@ static void repairJob_setup(RepairJob_t* job, const VIDEO_FRAME_S* f)
         job->state = NULL;
     }
     free(job->flags);
-    job->flags = NULL;
+    free(job->pendingFlags);
+    job->flags = job->pendingFlags = NULL;
+    job->pendingTint = false;   // a frame of the old size: its flags no longer fit
     job->width = f->mWidth;
     job->height = f->mHeight;
     job->disabled = true;
+    job->restart = true;
     job->periodUs = 0;
     job->gaps = job->over = 0;
     job->pauseUntil = 0;
@@ -549,19 +453,22 @@ static void repairJob_setup(RepairJob_t* job, const VIDEO_FRAME_S* f)
         LOGE("breakup repair: cannot handle this size, frames pass through unrepaired");
         return;
     }
+    // the top and the bottom half of each frame at the same time, one on each core
+    if( bk_set_threads(job->state, 2) != 0 ) {
+        LOGW("breakup repair: on one core only");
+    }
     if( job->debug == REPAIR_DEBUG_TINT ) {
         job->flags = malloc((size_t)(bk_rows(job->state) * bk_cols(job->state)));
+        job->pendingFlags = malloc((size_t)(bk_rows(job->state) * bk_cols(job->state)));
+        if( job->flags == NULL || job->pendingFlags == NULL ) {
+            free(job->flags);
+            free(job->pendingFlags);
+            job->flags = job->pendingFlags = NULL;
+        }
         LOGW("breakup repair: repair_debug=%d, repaired blocks are tinted", job->debug);
     }
     job->workLimit = bk_rows(job->state) * bk_cols(job->state) / 4;
     bk_set_work_limit(job->state, job->workLimit);
-    if( job->osdInPicture ) {
-        if( !repairOsd_open(&job->osd, f->mWidth, f->mHeight) ) {
-            LOGE("breakup repair: the OSD is in the picture and cannot be located, frames pass through unrepaired");
-            return;
-        }
-        repairOsd_read(&job->osd, job->state, (int)f->mHeight);     // all of it before the first frame
-    }
     job->disabled = false;
 }
 
@@ -592,14 +499,26 @@ static void repairJob_clock(RepairJob_t* job, uint64_t pts)
     job->lastPts = pts;
 }
 
-/* REPAIR_DEBUG_TINT: give every repaired block a colour cast, so it shows in the recording. */
-static void repairJob_tint(RepairJob_t* job, VIDEO_FRAME_S* f)
+/*
+ * REPAIR_DEBUG_TINT: give every repaired block of the frame waiting a colour cast, so it shows in
+ * the recording. Only once that frame has served as the next one's past: the repair compares
+ * with the past's colour, so a tint written earlier would look like damage.
+ */
+static void repairJob_tintPending(RepairJob_t* job)
 {
-    int rows = bk_rows(job->state), cols = bk_cols(job->state), r, c, y;
+    VIDEO_FRAME_S* f = &job->pending.VFrame;
+    int rows, cols, r, c, y;
 
+    if( !job->pendingTint ) {
+        return;
+    }
+    job->pendingTint = false;
+    job->pendingCached = true;      // written by the CPU: its cache lines must go before it is sent
+    rows = bk_rows(job->state);
+    cols = bk_cols(job->state);
     for( r = 0; r < rows; r++ ) {
         for( c = 0; c < cols; c++ ) {
-            if( job->flags[r * cols + c] ) {
+            if( job->pendingFlags[r * cols + c] ) {
                 // one block is 8 x 8 luma pixels: 4 rows of 4 colour pairs
                 for( y = 0; y < 4; y++ ) {
                     memset((uint8_t*)f->mpVirAddr[1] + (size_t)(r * 4 + y) * f->mWidth + c * 8, 240, 8);
@@ -609,15 +528,21 @@ static void repairJob_tint(RepairJob_t* job, VIDEO_FRAME_S* f)
     }
 }
 
-/* Repair one frame in place, unless that is not possible or not affordable right now. */
-static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame)
+/*
+ * Repair one frame in place, unless that is not possible or not affordable right now. Its past
+ * is the frame waiting in job->pending, if that was repaired right before. `cached` tells
+ * whether the CPU has touched this frame.
+ */
+static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame, bool* cached)
 {
     VIDEO_FRAME_S* f = &frame->VFrame;
-    RepairIonRange_t luma, chroma;
+    const VIDEO_FRAME_S* past;
     int64_t start, spent, period, budget;
     int blocks, flagged;
     bool comparing;
 
+    *cached = false;
+    job->tintNew = false;
     if( f->mWidth != job->width || f->mHeight != job->height ) {
         repairJob_setup(job, f);
     }
@@ -626,6 +551,7 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame)
 
     if( job->disabled ) {
         job->passed++;
+        job->restart = true;
         return;
     }
     if( f->mpVirAddr[0] == NULL || f->mpVirAddr[1] == NULL ) {
@@ -642,10 +568,8 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame)
         job->restart = true;
         return;
     }
-    if( job->restart ) {
-        bk_reset(job->state);
-        job->restart = false;
-    }
+    past = job->havePending && !job->restart ? &job->pending.VFrame : NULL;   // with none, the library starts afresh
+    job->restart = false;
     period = job->periodUs ? job->periodUs : 16667;
     if( job->periodUs ) {
         // a block is held for half a second at most, then shown as received
@@ -654,27 +578,18 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame)
     }
 
     start = repairPump_nowUs();
-    if( job->osdInPicture ) {
-        repairOsd_read(&job->osd, job->state, (int)(f->mHeight + REPAIR_OSD_SLICES - 1) / REPAIR_OSD_SLICES);
-    }
-    flagged = bk_process_nv(job->state, (uint8_t*)f->mpVirAddr[0], (int)f->mWidth,
-                            (uint8_t*)f->mpVirAddr[1], (int)f->mWidth, job->flags);
-    if( job->flags != NULL && flagged > 0 ) {
-        repairJob_tint(job, f);
-    }
-
-    // Everything read or written went through the CPU cache. Write it out so the encoder sees
-    // the repair, and drop it so that the next picture captured into this buffer is read from
-    // memory, not from the cache. Only the bytes just read are named: the range must be mapped.
-    luma.start = (long)f->mpVirAddr[0];
-    luma.end = luma.start + (long)(f->mWidth * f->mHeight);
-    chroma.start = (long)f->mpVirAddr[1];
-    chroma.end = chroma.start + (long)(f->mWidth * f->mHeight / 2);
-    if( ioctl(job->ionFd, REPAIR_ION_FLUSH_RANGE, &luma) != 0 || ioctl(job->ionFd, REPAIR_ION_FLUSH_RANGE, &chroma) != 0 ) {
-        // Without it the encoder may see half a repair, and old pictures may be read back.
-        LOGE("breakup repair: cache flush failed (%s), repair is off", strerror(errno));
-        job->disabled = true;
-        return;
+    flagged = bk_process_nv(job->state, (uint8_t*)f->mpVirAddr[0], (int)f->mWidth, (uint8_t*)f->mpVirAddr[1], (int)f->mWidth,
+                            past ? (const uint8_t*)past->mpVirAddr[0] : NULL, (int)f->mWidth,
+                            past ? (const uint8_t*)past->mpVirAddr[1] : NULL, (int)f->mWidth, job->flags);
+    *cached = true;
+    job->tintNew = job->flags != NULL && flagged > 0;
+    // The past has been read for the last time (and written when it was repaired): its cache
+    // lines go now, before it is sent. This frame's go once the next one has been repaired.
+    if( past != NULL ) {
+        repairJob_tintPending(job);
+        if( repairJob_flush(job, past) ) {
+            job->pendingCached = false;
+        }
     }
     spent = repairPump_nowUs() - start;
 
@@ -748,6 +663,66 @@ static void repairJob_log(RepairJob_t* job)
     job->usSum = job->usWorst = 0;
 }
 
+/* Send a frame to every encoder that takes one now; if none does, it goes back to the input. */
+static void repairPump_send(VIDEO_FRAME_INFO_S* frame)
+{
+    RepairHeld_t* slot = NULL;
+    VENC_CHN sinks[REPAIR_MAX_SINKS];
+    unsigned out = 0;
+    int nbSinks, i;
+
+    // Note the frame as out at every encoder before sending: an encoder may hand it back
+    // (repairPump_frameBack, on its own thread) before AW_MPI_VENC_SendFrame even returns.
+    pthread_mutex_lock(&repairPump.sendLock);
+    pthread_mutex_lock(&repairPump.lock);
+    nbSinks = repairPump_takers(sinks, &out);
+    for( i = 0; i < REPAIR_MAX_SINKS; i++ ) {
+        if( repairPump.sinks[i].used && !repairPump.sinks[i].closed && !(out & (1u << i)) ) {
+            repairPump.sinks[i].missed++;
+        }
+    }
+    for( i = 0; i < REPAIR_MAX_HELD; i++ ) {
+        if( !repairPump.held[i].used ) {
+            slot = &repairPump.held[i];
+            break;
+        }
+    }
+    if( slot != NULL ) {
+        slot->frame = *frame;
+        slot->out = out;
+        slot->late = false;
+        slot->since = repairPump_nowUs() / 1000;
+        slot->used = true;      // with nobody to take it, the next repairPump_giveBack returns it
+    }
+    pthread_mutex_unlock(&repairPump.lock);
+
+    if( slot == NULL ) {    // cannot happen: there are more slots than input buffers
+        AW_MPI_VI_ReleaseFrame(repairPump.viDev, repairPump.viChn, frame);
+        nbSinks = 0;
+    }
+    for( i = 0; i < nbSinks; i++ ) {
+        if( AW_MPI_VENC_SendFrame(sinks[i], frame, 0) != SUCCESS ) {
+            repairPump_frameBack(sinks[i], frame);     // it will not hand back what it did not take
+        }
+    }
+    pthread_mutex_unlock(&repairPump.sendLock);
+}
+
+/* The frame waiting in job->pending goes to the encoders, out of the CPU cache first. */
+static void repairPump_sendPending(RepairJob_t* job)
+{
+    if( !job->havePending ) {
+        return;
+    }
+    job->havePending = false;
+    repairJob_tintPending(job);
+    if( job->pendingCached ) {
+        repairJob_flush(job, &job->pending.VFrame);
+        job->pendingCached = false;
+    }
+    repairPump_send(&job->pending);
+}
+
 static void* repairPump_proc(void *arg)
 {
     VIDEO_FRAME_INFO_S frame;
@@ -760,20 +735,24 @@ static void* repairPump_proc(void *arg)
     memset(&job, 0, sizeof(job));
     job.pauseSeconds = REPAIR_PAUSE;
     job.debug = repairPump.debug;
-    job.osdInPicture = repairPump.osd;
-    job.osd.fd = -1;
+    job.restart = true;
     job.ionFd = open(REPAIR_ION_DEV, O_RDONLY | O_CLOEXEC);
 
     while( !repairPump_exiting() ) {
-        RepairHeld_t* slot = NULL;
         VENC_CHN sinks[REPAIR_MAX_SINKS];
         unsigned out = 0;
+        bool cached;
         int nbSinks;
 
         // While frames are out, look again soon: one that has come back must return to the
         // input, which has few buffers. (A timeout here is silent.)
         int stillOut = repairPump_giveBack(false);
-        if( AW_MPI_VI_GetFrame(repairPump.viDev, repairPump.viChn, &frame, stillOut ? 20 : 200) != SUCCESS ) {
+        if( AW_MPI_VI_GetFrame(repairPump.viDev, repairPump.viChn, &frame, stillOut || job.havePending ? 20 : 200) != SUCCESS ) {
+            // No new frame for a while: the one waiting goes out after all, and the next starts afresh.
+            if( job.havePending && repairPump_nowUs() - job.pendingSince > REPAIR_PENDING_MAX * 1000 ) {
+                repairPump_sendPending(&job);
+                job.restart = true;
+            }
             continue;
         }
         repairPump_giveBack(false);
@@ -782,13 +761,19 @@ static void* repairPump_proc(void *arg)
         nbSinks = repairPump_takers(sinks, &out);
         pthread_mutex_unlock(&repairPump.lock);
         if( nbSinks == 0 ) {
-            // every encoder is behind: nobody would take this frame, so it is not worth repairing
+            // every encoder is behind: nobody would take this frame, so it is not worth repairing.
+            // The frame waiting stays: it goes out with the next frame an encoder takes (or after
+            // REPAIR_PENDING_MAX), but is no longer the one right before the next.
             AW_MPI_VI_ReleaseFrame(repairPump.viDev, repairPump.viChn, &frame);
             job.dropped++;
+            job.restart = true;
+            if( job.havePending && repairPump_nowUs() - job.pendingSince > REPAIR_PENDING_MAX * 1000 ) {
+                repairPump_sendPending(&job);
+            }
             continue;
         }
 
-        repairJob_frame(&job, &frame);
+        repairJob_frame(&job, &frame, &cached);
         if( job.frames >= REPAIR_LOG_FRAMES ) {
             repairJob_log(&job);
             for( i = 0; i < REPAIR_MAX_SINKS; i++ ) {
@@ -805,51 +790,29 @@ static void* repairPump_proc(void *arg)
             }
         }
 
-        // Note the frame as out at every encoder before sending: an encoder may hand it back
-        // (repairPump_frameBack, on its own thread) before AW_MPI_VENC_SendFrame even returns.
-        pthread_mutex_lock(&repairPump.sendLock);
-        pthread_mutex_lock(&repairPump.lock);
-        nbSinks = repairPump_takers(sinks, &out);   // again: an encoder may have been stopped meanwhile
-        for( i = 0; i < REPAIR_MAX_SINKS; i++ ) {
-            if( repairPump.sinks[i].used && !repairPump.sinks[i].closed && !(out & (1u << i)) ) {
-                repairPump.sinks[i].missed++;
-            }
+        // The frame waiting has served as this one's past: now it can go. This one waits instead.
+        repairPump_sendPending(&job);
+        job.pending = frame;
+        job.pendingCached = cached;
+        job.pendingSince = repairPump_nowUs();
+        job.havePending = true;
+        if( job.tintNew ) {     // its flags wait with it; the other array is free for the next frame
+            uint8_t* t = job.flags;
+            job.flags = job.pendingFlags;
+            job.pendingFlags = t;
+            job.pendingTint = true;
         }
-        for( i = 0; i < REPAIR_MAX_HELD; i++ ) {
-            if( !repairPump.held[i].used ) {
-                slot = &repairPump.held[i];
-                break;
-            }
-        }
-        if( slot != NULL ) {
-            slot->frame = frame;
-            slot->out = out;
-            slot->late = false;
-            slot->since = repairPump_nowUs() / 1000;
-            slot->used = true;      // with nobody to take it, the next repairPump_giveBack returns it
-        }
-        pthread_mutex_unlock(&repairPump.lock);
-
-        if( slot == NULL ) {    // cannot happen: there are more slots than input buffers
-            AW_MPI_VI_ReleaseFrame(repairPump.viDev, repairPump.viChn, &frame);
-            nbSinks = 0;
-        }
-        for( i = 0; i < nbSinks; i++ ) {
-            if( AW_MPI_VENC_SendFrame(sinks[i], &frame, 0) != SUCCESS ) {
-                repairPump_frameBack(sinks[i], &frame);     // it will not hand back what it did not take
-            }
-        }
-        pthread_mutex_unlock(&repairPump.sendLock);
     }
 
-    // every encoder has been stopped and emptied by now (repairPump_detach)
+    // every encoder has been stopped and emptied by now (repairPump_detach): this only returns it
+    repairPump_sendPending(&job);
     repairPump_giveBack(true);
 
     if( job.state != NULL ) {
         bk_destroy(job.state);
     }
     free(job.flags);
-    repairOsd_close(&job.osd);
+    free(job.pendingFlags);
     if( job.ionFd >= 0 ) {
         close(job.ionFd);
     }
@@ -922,7 +885,6 @@ static ERRORTYPE repairPump_attach(Vi2Venc_t* vv)
     repairPump.viChn = MM_INVALID_CHN;
     repairPump.bExit = false;
     repairPump.debug = vv->viParams.repairDebug;
-    repairPump.osd = vv->viParams.repairOsd;
     for( chn = 0; chn < VIU_MAX_CHN_NUM; chn++ ) {
         if( AW_MPI_VI_CreateVirChn(repairPump.viDev, chn, NULL) == SUCCESS ) {
             repairPump.viChn = chn;

@@ -5,16 +5,19 @@
  * encoder (the goggles' record/WiFi path). Feed frames in order; each one is
  * repaired in place.
  *
- * A frame is 8-bit YUV 4:2:0: luma at full size, colour at half size in both
- * directions, either as two planes (bk_process) or as one plane of interleaved
- * pairs, NV12 or NV21 (bk_process_nv).
+ * A frame is 8-bit YUV 4:2:0 with the colour as one plane of interleaved pairs,
+ * NV12 or NV21: luma at full size, then height / 2 rows of width / 2 pairs.
  *
  * The frame must be the picture as the link sent it, not scaled: the method works
  * on the link's 8x8 pixel blocks, starting at the top left corner. Width must be a
  * multiple of 16 and height a multiple of 8 (1280x720 and 1920x1080 both are).
  *
- * The caller's frame is read once, front to back, and written only where a block
- * is repaired. Everything else happens on the library's own copy.
+ * The library keeps no copy of the picture. Instead the caller hands back the
+ * previous frame, as this library left it, with each new one: it is the "last good
+ * picture" that every block is compared with, and what a broken block is repaired
+ * from. The caller's frame is read once, front to back, and written only where a
+ * block is repaired; the previous frame is only read, and only around blocks that
+ * need a closer look.
  */
 #ifndef BREAKUP_H
 #define BREAKUP_H
@@ -40,32 +43,20 @@ void bk_reset(bk_state *state);
 void bk_set_max_hold(bk_state *state, int frames);
 
 /*
+ * Work on two cores: the top and the bottom half of each frame at the same time, the bottom on
+ * a thread the library starts (and stops in bk_destroy). The results are the same as with one.
+ * Needs a build with BK_THREADS defined (and -pthread). Returns 0 if that is how it will work,
+ * nonzero if not (frames too small, no threads in this build, or the thread could not start).
+ */
+int bk_set_threads(bk_state *state, int threads);
+
+/*
  * Limit the expensive part of the work per frame: at most this many blocks are compared with
  * the past (0, the default, means no limit). Blocks beyond the limit are shown as received.
  * A badly damaged frame costs several times a clean one; this is how a caller with a fixed
  * time per frame keeps that bounded.
  */
 void bk_set_work_limit(bk_state *state, int blocks);
-
-/*
- * Overlay: pixels that were drawn onto the picture after the link, such as the goggles' OSD.
- * They are not judged (a digit that changes looks like breakup) and never overwritten: a block
- * the overlay touches is still repaired, around it.
- *
- * The overlay is a bitmap, one bit per luma pixel: each picture row is width / 8 bytes, the
- * leftmost pixel of a byte in its top bit; 1 = overlay. bk_overlay_rows sets `rows` rows of it
- * from `first_row` on (bits = NULL clears them); the other rows keep what they had. It costs
- * next to nothing when the rows have not changed. bk_reset leaves the overlay alone.
- */
-void bk_overlay_rows(bk_state *state, int first_row, int rows, const uint8_t *bits);
-#define BK_OVERLAY_MAX_BYTES 512 /* the longest row of that bitmap: the widest picture is 4096 */
-
-/*
- * One row of such a bitmap from one row of a picture with four bytes per pixel (blue, green,
- * red, unused), as a frame buffer has: every pixel whose colour is not `empty` (0xRRGGBB)
- * is overlay. Writes width / 8 bytes.
- */
-void bk_bits_from_bgrx(const uint8_t *pixels, int width, uint32_t empty, uint8_t *bits);
 
 /* Blocks per frame: (height / BK_BLOCK) rows of (width / BK_BLOCK). */
 int bk_rows(const bk_state *state);
@@ -76,22 +67,20 @@ int bk_last_work(const bk_state *state);
 int bk_last_limited(const bk_state *state);
 
 /*
- * Judge one frame and repair it in place: every block found to be breakup is
- * overwritten with its last good content.
+ * Judge one frame and repair it in place: every block found to be breakup is overwritten
+ * with its content in the previous frame.
+ *
+ * past_luma / past_chroma: the frame passed in the previous call, as that call left it, and
+ * unchanged since. NULL when there is none (the first frame, or after frames were skipped):
+ * then nothing is judged, and the frame is only taken as the past for the next one.
  *
  * flags, if not NULL, receives one byte per block, row by row: 1 = breakup.
  * Returns the number of blocks flagged.
  */
-int bk_process(bk_state *state,
-               uint8_t *luma, int luma_stride,
-               uint8_t *chroma_a, int chroma_a_stride,
-               uint8_t *chroma_b, int chroma_b_stride,
-               uint8_t *flags);
-
-/* The same for NV12 / NV21: `chroma` holds width / 2 interleaved colour pairs per row. */
 int bk_process_nv(bk_state *state,
-                  uint8_t *luma, int luma_stride,
-                  uint8_t *chroma, int chroma_stride,
+                  uint8_t *luma, int luma_stride, uint8_t *chroma, int chroma_stride,
+                  const uint8_t *past_luma, int past_luma_stride,
+                  const uint8_t *past_chroma, int past_chroma_stride,
                   uint8_t *flags);
 
 #ifdef __cplusplus
