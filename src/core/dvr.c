@@ -75,11 +75,16 @@ void dvr_select_audio_source(uint8_t source) {
     system_exec(buf);
 }
 
-// Link breakup repair in the record program: record.conf, [vi] repair_breakup.
+// Link breakup repair in the record program: record.conf, [vi] repair_breakup, and
+// [vi] repair_osd: the record program lays the OSD over the repaired picture itself.
 // Call with dvr_mutex held.
 static void dvr_put_repair_conf(bool on) {
+    int osd = on && g_setting.record.osd ? 1 : 0;
+
     if (ini_getl("vi", "repair_breakup", -1, REC_CONF) != (on ? 1 : 0))
         ini_putl("vi", "repair_breakup", on ? 1 : 0, REC_CONF);
+    if (ini_getl("vi", "repair_osd", -1, REC_CONF) != osd)
+        ini_putl("vi", "repair_osd", osd, REC_CONF);
 }
 
 // The repair works on the 8x8 blocks of the picture the link sent, so it is only possible
@@ -104,10 +109,14 @@ static bool dvr_can_repair_breakup(video_resolution_t fmt) {
 // dvr_update_vi_conf() and before REC_STOP_LIVE, with link_video = true only while the
 // HDZero receiver is the video source. (dvr_update_vi_conf() alone leaves the repair off.)
 //
-// While the repair is on, the picture the recorder gets has no OSD, whatever "Record OSD"
-// says: an OSD digit that changes would look like breakup. The FPGA then lays the OSD over
-// the screens only. When the repair goes off, "Record OSD" applies again; the menu and HDMI in
-// set the register their own way (Display_UI_init, Source_HDMI_in), and keep what they set.
+// While the repair is on, the picture the recorder gets from the FPGA has no OSD, whatever
+// "Record OSD" says: an OSD digit that changes would look like breakup. The FPGA then lays the
+// OSD over the screens only. With "Record OSD" on, the record program puts it back into the
+// recording and the stream after the repair (record.conf [vi] repair_osd), from the OSD this
+// program draws into /dev/fb0. "Record OSD" is read here, so a change to it takes effect at
+// the next call (the next switch of source or camera mode). When the repair goes off, "Record
+// OSD" applies to the FPGA again; the menu and HDMI in set the register their own way
+// (Display_UI_init, Source_HDMI_in), and keep what they set.
 void dvr_update_repair_conf(bool link_video) {
     static bool osd_held_back = false;
     bool on = g_setting.record.repair_breakup && link_video && dvr_can_repair_breakup(CAM_MODE);

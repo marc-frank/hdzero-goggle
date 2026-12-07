@@ -24,12 +24,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/fb.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "vi2venc.h"
 #include "breakup.h"
+#include "osd_mix.h"
 #include "spspps_patch.h"
 
 #define max(a, b)  ((a)>(b) ? (a) : (b))
@@ -151,8 +156,11 @@ static void* vi2venc_frameProc(void *arg)
  * every encoder. The repair compares each frame with the one before, as repaired, so that one
  * is held back until then: the encoders get every frame one frame later than without repair.
  *
- * The picture has no OSD while the repair is on (the menu program sees to that): a digit that
- * changes would look like breakup. The OSD stays on the screens.
+ * The picture comes without the OSD while the repair is on (the menu program sees to that): a
+ * digit that changes would look like breakup. The OSD stays on the screens; with [vi] repair_osd
+ * the pump lays it over every frame it sends, once the repair is done with that frame (see
+ * RepairOsd_t below). Only what the pump sends gets it: the DVR file's thumbnail (jpegenc.c,
+ * which takes its frame from the input) has no OSD while the repair is on.
  *
  * All input channels hand out the same buffers, so a frame cannot be repaired for one encoder
  * and left alone for another. Repair is therefore on for every encoder that runs, or for none:
@@ -221,6 +229,7 @@ static struct
     bool        running;
     bool        bExit;
     int         debug;
+    bool        osd;        // [vi] repair_osd
     VI_DEV      viDev;
     VI_CHN      viChn;
     RepairSink_t sinks[REPAIR_MAX_SINKS];
@@ -348,6 +357,244 @@ static int repairPump_takers(VENC_CHN* chns, unsigned* out)
     return nb;
 }
 
+/*
+ * The OSD, put back into the picture after the repair ([vi] repair_osd, written by the menu
+ * program when "Record OSD" is on).
+ *
+ * The menu program draws the OSD into the frame buffer /dev/fb0, from which the FPGA lays it
+ * over the screens (and, without the repair, over the recorder's picture). Its rows are as long
+ * as the picture and start at the start of the memory (src/driver/fbtools.c, ui_porting.c);
+ * a pixel of 0x7f7f7f is empty. See osd_mix.h for how it is laid over a frame.
+ *
+ * A thread of its own reads the frame buffer and converts it into one of two osd_mix; a complete
+ * conversion is swapped with the one the pump lays over frames. To leave the repair's two
+ * threads their cores, it runs at a lower priority, reads REPAIR_OSD_BAND rows at a time and
+ * rests after each band so that it never takes more than REPAIR_OSD_DUTY percent of a core, and
+ * starts a pass at most every REPAIR_OSD_PASS ms. The OSD in the recording lags the screens by
+ * up to about two passes. The menu program writes the frame buffer while it is read: a pass may
+ * catch an OSD half updated, as the FPGA may.
+ *
+ * Whatever goes wrong with the frame buffer: one line in the log, and the frames go out without
+ * the OSD. The repair does not depend on it.
+ */
+#define REPAIR_OSD_DEV      "/dev/fb0"
+#define REPAIR_OSD_PASS     100     // ms: the frame buffer is read once in this time at most
+#define REPAIR_OSD_DUTY     10      // percent of one core the reading may take
+#define REPAIR_OSD_BAND     16      // rows read at a time
+#define REPAIR_OSD_REST     500     // us: the shortest rest after a band
+#define REPAIR_OSD_NICE     10      // the reader's priority: below the repair's threads (0)
+
+typedef struct
+{
+    // The reader rests under a lock of its own: the pump never waits on it. Were the pump's lock
+    // taken for each rest, a reader preempted on waking (it runs at a lower priority) could keep
+    // the pump waiting hundreds of times a second; now they share `lock` only for the swap.
+    pthread_mutex_t stopLock;   // guards `stop`
+    pthread_cond_t  wake;       // signalled when `stop` is set
+    bool            stop;
+    pthread_mutex_t lock;       // guards the fields from `ready` to `passUsWorst`
+    osd_mix*        ready;      // the newest complete conversion: laid over frames, under `lock`
+    unsigned        passes;     // conversions completed since the last log line
+    int64_t         passUsSum, passUsWorst;    // CPU time they took
+
+    // set before the thread starts, and not changed while it runs
+    pthread_t       thread;
+    int             fd;
+    const uint8_t*  mem;        // the frame buffer, mapped as the menu program maps it
+    size_t          mapLen;
+    int             width, height;
+    PIXEL_FORMAT_E  format;     // of the frames it is converted for
+    osd_mix*        spare;      // the reader thread's: it converts into this one
+} RepairOsd_t;
+
+static int64_t repairOsd_cpuUs(void)
+{
+    struct timespec t;
+
+    if( clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0 ) {
+        return repairPump_nowUs();
+    }
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* Wait `us` microseconds, or until told to stop. Returns true when told to stop. */
+static bool repairOsd_rest(RepairOsd_t* osd, int64_t us)
+{
+    struct timespec until;
+    bool stop;
+    int ret = 0;
+
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += (time_t)(us / 1000000);
+    until.tv_nsec += (long)(us % 1000000) * 1000;
+    if( until.tv_nsec >= 1000000000 ) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&osd->stopLock);
+    while( !osd->stop && ret == 0 ) {
+        ret = pthread_cond_timedwait(&osd->wake, &osd->stopLock, &until);
+    }
+    stop = osd->stop;
+    pthread_mutex_unlock(&osd->stopLock);
+
+    return stop;
+}
+
+static void* repairOsd_proc(void* arg)
+{
+    RepairOsd_t* osd = (RepairOsd_t*)arg;
+    int pitch = osd->width * 4;     // the menu program's rows: as long as the picture's
+
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), REPAIR_OSD_NICE);
+
+    for( ;; ) {
+        int64_t began = repairPump_nowUs(), cpu = 0, rest;
+        osd_mix* done;
+        int row;
+
+        osd_mix_begin(osd->spare);
+        for( row = 0; row < osd->height; row += REPAIR_OSD_BAND ) {
+            int count = osd->height - row < REPAIR_OSD_BAND ? osd->height - row : REPAIR_OSD_BAND;
+            int64_t band = repairOsd_cpuUs();
+            osd_mix_rows(osd->spare, osd->mem + (size_t)row * (size_t)pitch, pitch, row, count);
+            band = repairOsd_cpuUs() - band;
+            cpu += band;
+            // rest so that this band took no more than REPAIR_OSD_DUTY percent of the time
+            if( repairOsd_rest(osd, max(band * (100 - REPAIR_OSD_DUTY) / REPAIR_OSD_DUTY, REPAIR_OSD_REST)) ) {
+                return NULL;
+            }
+        }
+        osd_mix_end(osd->spare);
+
+        pthread_mutex_lock(&osd->lock);
+        done = osd->spare;
+        osd->spare = osd->ready;    // the pump lays only `ready` over frames, under the lock
+        osd->ready = done;
+        osd->passes++;
+        osd->passUsSum += cpu;
+        if( cpu > osd->passUsWorst ) {
+            osd->passUsWorst = cpu;
+        }
+        pthread_mutex_unlock(&osd->lock);
+
+        rest = began + REPAIR_OSD_PASS * 1000 - repairPump_nowUs();
+        if( repairOsd_rest(osd, max(rest, REPAIR_OSD_REST)) ) {
+            return NULL;
+        }
+    }
+}
+
+/* Start reading the OSD for frames of this size and format. NULL (and a line in the log) if
+   that cannot be done: frames then go out without it. */
+static RepairOsd_t* repairOsd_start(int width, int height, PIXEL_FORMAT_E format)
+{
+    RepairOsd_t* osd = (RepairOsd_t*)calloc(1, sizeof(RepairOsd_t));
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    pthread_condattr_t attr;
+    long page = sysconf(_SC_PAGESIZE);
+    void* mem;
+
+    if( osd == NULL ) {
+        LOGE("breakup repair: no OSD: out of memory; frames go out without it");
+        return NULL;
+    }
+    osd->fd = open(REPAIR_OSD_DEV, O_RDONLY | O_CLOEXEC);
+    if( osd->fd < 0 ) {
+        LOGE("breakup repair: no OSD: cannot open " REPAIR_OSD_DEV " (%s); frames go out without it", strerror(errno));
+        free(osd);
+        return NULL;
+    }
+    memset(&var, 0, sizeof(var));
+    memset(&fix, 0, sizeof(fix));
+    if( ioctl(osd->fd, FBIOGET_VSCREENINFO, &var) != 0 || ioctl(osd->fd, FBIOGET_FSCREENINFO, &fix) != 0 ) {
+        LOGE("breakup repair: no OSD: " REPAIR_OSD_DEV " does not tell its size (%s); frames go out without it", strerror(errno));
+        goto fail;
+    }
+    LOGD("breakup repair: OSD frame buffer %ux%u (virtual %ux%u), %u bits per pixel, rows of %u bytes, %u bytes",
+         var.xres, var.yres, var.xres_virtual, var.yres_virtual, var.bits_per_pixel, fix.line_length, fix.smem_len);
+    if( var.bits_per_pixel != 32 || (uint64_t)fix.smem_len < (uint64_t)width * (uint64_t)height * 4 ) {
+        LOGE("breakup repair: no OSD: the frame buffer does not hold a %dx%d picture of 32-bit pixels; frames go out without it",
+             width, height);
+        goto fail;
+    }
+    if( page <= 0 ) {
+        page = 4096;
+    }
+    // as the menu program maps it (fb_open): its rows start at the start of this
+    osd->mapLen = (size_t)fix.smem_len + (size_t)(fix.smem_start & (unsigned long)(page - 1));
+    mem = mmap(NULL, osd->mapLen, PROT_READ, MAP_SHARED, osd->fd, 0);
+    if( mem == MAP_FAILED ) {
+        LOGE("breakup repair: no OSD: cannot map the frame buffer (%s); frames go out without it", strerror(errno));
+        goto fail;
+    }
+    osd->mem = (const uint8_t*)mem;
+    osd->width = width;
+    osd->height = height;
+    osd->format = format;
+    osd->ready = osd_mix_create(width, height, format == MM_PIXEL_FORMAT_YVU_SEMIPLANAR_420 ? 1 : 0);
+    osd->spare = osd_mix_create(width, height, format == MM_PIXEL_FORMAT_YVU_SEMIPLANAR_420 ? 1 : 0);
+    if( osd->ready == NULL || osd->spare == NULL ) {
+        LOGE("breakup repair: no OSD: not for a %dx%d picture, or out of memory; frames go out without it", width, height);
+        goto fail;
+    }
+    pthread_mutex_init(&osd->lock, NULL);
+    pthread_mutex_init(&osd->stopLock, NULL);
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);     // repairOsd_rest waits on this clock
+    pthread_cond_init(&osd->wake, &attr);
+    pthread_condattr_destroy(&attr);
+    if( pthread_create(&osd->thread, NULL, repairOsd_proc, osd) != 0 ) {
+        LOGE("breakup repair: no OSD: no thread for it; frames go out without it");
+        pthread_cond_destroy(&osd->wake);
+        pthread_mutex_destroy(&osd->stopLock);
+        pthread_mutex_destroy(&osd->lock);
+        goto fail;
+    }
+    LOGD("breakup repair: the OSD goes into the picture");
+    return osd;
+
+fail:
+    if( osd->ready != NULL ) {
+        osd_mix_destroy(osd->ready);
+    }
+    if( osd->spare != NULL ) {
+        osd_mix_destroy(osd->spare);
+    }
+    if( osd->mem != NULL ) {
+        munmap((void*)osd->mem, osd->mapLen);
+    }
+    close(osd->fd);
+    free(osd);
+    return NULL;
+}
+
+/* Stop the reader, wait for it, and let go of everything. */
+static void repairOsd_stop(RepairOsd_t** osdp)
+{
+    RepairOsd_t* osd = *osdp;
+
+    if( osd == NULL ) {
+        return;
+    }
+    *osdp = NULL;
+    pthread_mutex_lock(&osd->stopLock);
+    osd->stop = true;
+    pthread_cond_signal(&osd->wake);
+    pthread_mutex_unlock(&osd->stopLock);
+    pthread_join(osd->thread, NULL);    // it stops after the band it is converting
+
+    pthread_cond_destroy(&osd->wake);
+    pthread_mutex_destroy(&osd->stopLock);
+    pthread_mutex_destroy(&osd->lock);
+    osd_mix_destroy(osd->ready);
+    osd_mix_destroy(osd->spare);
+    munmap((void*)osd->mem, osd->mapLen);
+    close(osd->fd);
+    free(osd);
+}
+
 /* What the pump thread knows about the picture and about how the repair is doing. */
 typedef struct
 {
@@ -359,9 +606,15 @@ typedef struct
     bool        disabled;       // this picture cannot be repaired: frames pass through
     bool        restart;        // the frame before this one was not repaired: there is no past to compare with
     bool        noAddress;      // frames came without addresses, and the log says so
+    bool        flushFailed;    // the cache flush was refused: no more OSD (what the CPU writes might not arrive whole)
     int         debug;
     unsigned    width, height;
     int         ionFd;
+    bool        osdWanted;      // [vi] repair_osd
+    RepairOsd_t* osd;           // reads the OSD for frames of this size; NULL: frames go out without it
+    unsigned    osdFrames;      // since the last log line: frames the OSD was laid over,
+    int         osdPixels;      // the pixels it covered in the last of them,
+    int64_t     osdUsSum, osdUsWorst;  // and the time that took
     uint64_t    lastPts;
     int64_t     periodUs;       // time between two frames, smoothed; 0 until known
     int         gaps;           // frames in a row that came much later than periodUs says
@@ -378,6 +631,7 @@ typedef struct
     // Then it goes to the encoders. This holds every frame back by one.
     bool        havePending;
     bool        pendingCached;  // the CPU has read or written it: its cache lines must go before it is sent
+    bool        pendingOsd;     // the OSD has yet to be laid over it (once it is nobody's past)
     VIDEO_FRAME_INFO_S pending;
     int64_t     pendingSince;   // us
 } RepairJob_t;
@@ -390,6 +644,7 @@ typedef struct
 static bool repairJob_flush(RepairJob_t* job, const VIDEO_FRAME_S* f)
 {
     RepairIonRange_t luma, chroma;
+    int err;
 
     luma.start = (long)f->mpVirAddr[0];
     luma.end = luma.start + (long)(f->mWidth * f->mHeight);
@@ -398,16 +653,76 @@ static bool repairJob_flush(RepairJob_t* job, const VIDEO_FRAME_S* f)
     if( ioctl(job->ionFd, REPAIR_ION_FLUSH_RANGE, &luma) == 0 && ioctl(job->ionFd, REPAIR_ION_FLUSH_RANGE, &chroma) == 0 ) {
         return true;
     }
+    err = errno;    // before any line in the log, which may change it
     if( !job->disabled ) {
-        LOGE("breakup repair: cache flush failed (%s), repair is off", strerror(errno));
+        LOGE("breakup repair: cache flush failed (%s), repair is off", strerror(err));
         job->disabled = true;
     }
+    if( !job->flushFailed && job->osd != NULL ) {
+        // no more OSD from here on (repairJob_osdPending): its reader can stop too
+        LOGE("breakup repair: cache flush failed (%s), frames go out without the OSD", strerror(err));
+        repairOsd_stop(&job->osd);
+    }
+    job->flushFailed = true;
     return false;
+}
+
+/*
+ * Lay the OSD over the frame waiting in job->pending: once, and only once it can no longer be the
+ * next frame's past (the repair compares with the past as it left it, and an OSD laid over it
+ * would look like damage). After repairJob_tintPending, so that the OSD is on top. The frame
+ * must then be flushed before it is sent (pendingCached). Returns the time this took, in us.
+ *
+ * Frames that come without addresses, or of another size or format than the reader was started
+ * for, go out without the OSD, and so does everything once a cache flush has been refused.
+ */
+static int64_t repairJob_osdPending(RepairJob_t* job)
+{
+    VIDEO_FRAME_S* f = &job->pending.VFrame;
+    RepairOsd_t* osd = job->osd;
+    int64_t start, spent;
+    int pixels;
+
+    if( !job->pendingOsd ) {
+        return 0;
+    }
+    job->pendingOsd = false;
+    if( osd == NULL || job->flushFailed || f->mpVirAddr[0] == NULL || f->mpVirAddr[1] == NULL ||
+        (int)f->mWidth != osd->width || (int)f->mHeight != osd->height || f->mPixelFormat != osd->format ) {
+        return 0;
+    }
+
+    start = repairPump_nowUs();
+    pthread_mutex_lock(&osd->lock);     // the reader swaps `ready` only under it
+    pixels = osd_mix_pixels(osd->ready);
+    if( pixels > 0 ) {
+        osd_mix_apply(osd->ready, (uint8_t*)f->mpVirAddr[0], (int)f->mWidth, (uint8_t*)f->mpVirAddr[1], (int)f->mWidth);
+    }
+    pthread_mutex_unlock(&osd->lock);
+    spent = repairPump_nowUs() - start;
+
+    if( pixels > 0 ) {
+        job->pendingCached = true;      // written by the CPU: its cache lines must go before it is sent
+        job->osdFrames++;
+        job->osdPixels = pixels;
+        job->osdUsSum += spent;
+        if( spent > job->osdUsWorst ) {
+            job->osdUsWorst = spent;
+        }
+    }
+    return spent;
 }
 
 /* Is this a picture the repair can work on? Called for the first frame and when the size changes. */
 static void repairJob_setup(RepairJob_t* job, const VIDEO_FRAME_S* f)
 {
+    bool twoPlanes, knownRows;
+
+    // The frame waiting is of the old size: nobody's past any more. It gets the OSD now, from
+    // the reader for its size, which then makes way for one for the new size.
+    repairJob_osdPending(job);
+    repairOsd_stop(&job->osd);
+
     if( job->state != NULL ) {
         bk_destroy(job->state);
         job->state = NULL;
@@ -429,18 +744,35 @@ static void repairJob_setup(RepairJob_t* job, const VIDEO_FRAME_S* f)
          f->mWidth, f->mHeight, (int)f->mPixelFormat, f->mStride[0], f->mStride[1],
          f->mpVirAddr[0], f->mpVirAddr[1], f->mPhyAddr[0], f->mPhyAddr[1], (unsigned long long)f->mpts);
 
+    twoPlanes = f->mPixelFormat == MM_PIXEL_FORMAT_YVU_SEMIPLANAR_420 || f->mPixelFormat == MM_PIXEL_FORMAT_YUV_SEMIPLANAR_420;
+    // Rows follow each other without gaps (1280 and 1920 need no padding). The vendor library
+    // puts the size of the plane into mStride, not the length of a row; anything else is a
+    // layout this code does not know.
+    knownRows = f->mStride[0] == 0 || f->mStride[0] == f->mWidth || f->mStride[0] >= f->mWidth * f->mHeight;
+
+    // The OSD goes over every frame sent, repaired or not (repair_debug=2 too), as long as the
+    // CPU can write into the frames and flush them.
+    if( job->osdWanted ) {
+        if( !twoPlanes || !knownRows ) {
+            LOGE("breakup repair: no OSD: a picture layout this code does not know; frames go out without it");
+        }
+        else if( job->ionFd < 0 ) {
+            LOGE("breakup repair: no OSD: no " REPAIR_ION_DEV " for the cache flush; frames go out without it");
+        }
+        else if( !job->flushFailed ) {
+            job->osd = repairOsd_start((int)f->mWidth, (int)f->mHeight, f->mPixelFormat);
+        }
+    }
+
     if( job->debug == REPAIR_DEBUG_IDLE ) {
         LOGW("breakup repair: repair_debug=%d, frames pass through the pump untouched", job->debug);
         return;
     }
-    if( f->mPixelFormat != MM_PIXEL_FORMAT_YVU_SEMIPLANAR_420 && f->mPixelFormat != MM_PIXEL_FORMAT_YUV_SEMIPLANAR_420 ) {
+    if( !twoPlanes ) {
         LOGE("breakup repair: not a two-plane 4:2:0 picture, frames pass through unrepaired");
         return;
     }
-    // Rows follow each other without gaps (1280 and 1920 need no padding). The vendor library
-    // puts the size of the plane into mStride, not the length of a row; anything else is a
-    // layout this code does not know.
-    if( f->mStride[0] != 0 && f->mStride[0] != f->mWidth && f->mStride[0] < f->mWidth * f->mHeight ) {
+    if( !knownRows ) {
         LOGE("breakup repair: unknown row layout, frames pass through unrepaired");
         return;
     }
@@ -537,7 +869,7 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame, bool* c
 {
     VIDEO_FRAME_S* f = &frame->VFrame;
     const VIDEO_FRAME_S* past;
-    int64_t start, spent, period, budget;
+    int64_t start, spent, period, budget, osdUs = 0, whole;
     int blocks, flagged;
     bool comparing;
 
@@ -577,21 +909,32 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame, bool* c
         bk_set_max_hold(job->state, hold < 8 ? 8 : (hold > 60 ? 60 : hold));
     }
 
+    // The frame waiting is not this one's past: it can have its tint and OSD at once.
+    if( past == NULL ) {
+        repairJob_tintPending(job);
+        osdUs = repairJob_osdPending(job);
+    }
+
     start = repairPump_nowUs();
     flagged = bk_process_nv(job->state, (uint8_t*)f->mpVirAddr[0], (int)f->mWidth, (uint8_t*)f->mpVirAddr[1], (int)f->mWidth,
                             past ? (const uint8_t*)past->mpVirAddr[0] : NULL, (int)f->mWidth,
                             past ? (const uint8_t*)past->mpVirAddr[1] : NULL, (int)f->mWidth, job->flags);
     *cached = true;
     job->tintNew = job->flags != NULL && flagged > 0;
-    // The past has been read for the last time (and written when it was repaired): its cache
-    // lines go now, before it is sent. This frame's go once the next one has been repaired.
+    // The past has been read for the last time (and written when it was repaired): now it gets
+    // its tint and OSD, and its cache lines go, before it is sent. This frame's go once the next
+    // one has been repaired.
     if( past != NULL ) {
         repairJob_tintPending(job);
+        osdUs = repairJob_osdPending(job);
         if( repairJob_flush(job, past) ) {
             job->pendingCached = false;
         }
     }
-    spent = repairPump_nowUs() - start;
+    // The OSD is not the repair's work: it is left out of the repair's share below, but counts
+    // when a frame took longer than a whole frame period (the pump falls behind the input).
+    spent = repairPump_nowUs() - start - (past != NULL ? osdUs : 0);
+    whole = spent + osdUs;
 
     job->repaired += (unsigned)flagged;
     job->limited += bk_last_limited(job->state) ? 1 : 0;
@@ -616,9 +959,9 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame, bool* c
     budget = period * REPAIR_SHARE / 100;
     blocks = bk_rows(job->state) * bk_cols(job->state);
     comparing = bk_last_work(job->state) * 2 >= job->workLimit;
-    if( spent > budget ) {
-        job->over += (spent > period && job->lastOverPeriod) ? 10 : 2;
-        if( job->workLimit > blocks / 8 && comparing ) {
+    if( spent > budget || whole > period ) {
+        job->over += (whole > period && job->lastOverPeriod) ? 10 : 2;
+        if( spent > budget && job->workLimit > blocks / 8 && comparing ) {
             job->workLimit = job->workLimit / 2 > blocks / 8 ? job->workLimit / 2 : blocks / 8;
             bk_set_work_limit(job->state, job->workLimit);
         }
@@ -632,7 +975,7 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame, bool* c
             bk_set_work_limit(job->state, job->workLimit);
         }
     }
-    job->lastOverPeriod = spent > period;
+    job->lastOverPeriod = whole > period;
 
     if( job->over >= 30 && comparing && job->workLimit > blocks / 32 ) {
         job->workLimit = job->workLimit / 2 > blocks / 32 ? job->workLimit / 2 : blocks / 32;
@@ -640,8 +983,8 @@ static void repairJob_frame(RepairJob_t* job, VIDEO_FRAME_INFO_S* frame, bool* c
         job->over = 15;
     }
     else if( job->over >= 30 ) {
-        LOGW("breakup repair: too slow (%d us for a frame every %d us), off for %d s",
-             (int)spent, (int)period, job->pauseSeconds);
+        LOGW("breakup repair: too slow (%d us for a frame every %d us, %d of them for the OSD), off for %d s",
+             (int)whole, (int)period, (int)osdUs, job->pauseSeconds);
         job->pauseUntil = f->mpts + (uint64_t)job->pauseSeconds * 1000000;
         job->pauseSeconds = job->pauseSeconds * 2 > REPAIR_PAUSE_MAX ? REPAIR_PAUSE_MAX : job->pauseSeconds * 2;
         job->over = 0;
@@ -656,6 +999,27 @@ static void repairJob_log(RepairJob_t* job)
          "%d us per frame, worst %d us; %u frames cut short, limit %d blocks",
          job->frames, (int)job->periodUs, job->passed, job->dropped, job->repaired,
          done ? (int)(job->usSum / done) : 0, (int)job->usWorst, job->limited, job->workLimit);
+    if( job->osd != NULL ) {
+        unsigned passes;
+        int64_t passSum, passWorst;
+
+        pthread_mutex_lock(&job->osd->lock);
+        passes = job->osd->passes;
+        passSum = job->osd->passUsSum;
+        passWorst = job->osd->passUsWorst;
+        job->osd->passes = 0;
+        job->osd->passUsSum = job->osd->passUsWorst = 0;
+        pthread_mutex_unlock(&job->osd->lock);
+        if( passes != 0 ) {
+            passSum /= passes;
+        }
+        LOGD("breakup repair: OSD over %u frames, %d pixels; %d us per frame, worst %d us; "
+             "%u reads of the frame buffer, %d.%d ms each, worst %d.%d ms",
+             job->osdFrames, job->osdPixels, job->osdFrames ? (int)(job->osdUsSum / job->osdFrames) : 0, (int)job->osdUsWorst,
+             passes, (int)(passSum / 1000), (int)(passSum % 1000 / 100), (int)(passWorst / 1000), (int)(passWorst % 1000 / 100));
+    }
+    job->osdFrames = 0;
+    job->osdUsSum = job->osdUsWorst = 0;
     if( job->passed == 0 ) {
         job->pauseSeconds = REPAIR_PAUSE;   // a good stretch: the next pause, if any, is short again
     }
@@ -716,6 +1080,7 @@ static void repairPump_sendPending(RepairJob_t* job)
     }
     job->havePending = false;
     repairJob_tintPending(job);
+    repairJob_osdPending(job);
     if( job->pendingCached ) {
         repairJob_flush(job, &job->pending.VFrame);
         job->pendingCached = false;
@@ -735,6 +1100,7 @@ static void* repairPump_proc(void *arg)
     memset(&job, 0, sizeof(job));
     job.pauseSeconds = REPAIR_PAUSE;
     job.debug = repairPump.debug;
+    job.osdWanted = repairPump.osd;
     job.restart = true;
     job.ionFd = open(REPAIR_ION_DEV, O_RDONLY | O_CLOEXEC);
 
@@ -794,6 +1160,7 @@ static void* repairPump_proc(void *arg)
         repairPump_sendPending(&job);
         job.pending = frame;
         job.pendingCached = cached;
+        job.pendingOsd = true;
         job.pendingSince = repairPump_nowUs();
         job.havePending = true;
         if( job.tintNew ) {     // its flags wait with it; the other array is free for the next frame
@@ -807,6 +1174,7 @@ static void* repairPump_proc(void *arg)
     // every encoder has been stopped and emptied by now (repairPump_detach): this only returns it
     repairPump_sendPending(&job);
     repairPump_giveBack(true);
+    repairOsd_stop(&job.osd);
 
     if( job.state != NULL ) {
         bk_destroy(job.state);
@@ -830,7 +1198,10 @@ static bool repairPump_wanted(bool asked)
     wanted = repairPump.nbSinks > 0 ? true : (vi2venc_nbDirect > 0 ? false : asked);
     pthread_mutex_unlock(&repairPump.lock);
     if( wanted != asked ) {
-        LOGW("breakup repair: %s, like the encoder already running", wanted ? "on" : "off");
+        // Off here means without the OSD, too: record.conf asks for the repair, so the menu
+        // program has the FPGA leave the OSD out of the picture, and only the pump lays it over.
+        LOGW("breakup repair: %s, like the encoder already running%s", wanted ? "on" : "off",
+             wanted ? "" : " (and the picture has no OSD)");
     }
 
     return wanted;
@@ -877,6 +1248,10 @@ static ERRORTYPE repairPump_attach(Vi2Venc_t* vv)
             LOGW("breakup repair: repair_debug=%d ignored, the pump runs with %d until all encoders have stopped",
                  vv->viParams.repairDebug, repairPump.debug);
         }
+        if( ret == SUCCESS && vv->viParams.repairOsd != repairPump.osd ) {
+            LOGW("breakup repair: repair_osd=%d ignored, the pump runs with %d until all encoders have stopped",
+                 vv->viParams.repairOsd ? 1 : 0, repairPump.osd ? 1 : 0);
+        }
         return ret;
     }
 
@@ -885,6 +1260,7 @@ static ERRORTYPE repairPump_attach(Vi2Venc_t* vv)
     repairPump.viChn = MM_INVALID_CHN;
     repairPump.bExit = false;
     repairPump.debug = vv->viParams.repairDebug;
+    repairPump.osd = vv->viParams.repairOsd;
     for( chn = 0; chn < VIU_MAX_CHN_NUM; chn++ ) {
         if( AW_MPI_VI_CreateVirChn(repairPump.viDev, chn, NULL) == SUCCESS ) {
             repairPump.viChn = chn;

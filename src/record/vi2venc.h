@@ -154,6 +154,7 @@ typedef struct
     int fps;
     bool repairBreakup;     // repair link breakup in each frame before it is encoded (see breakup.h)
     int  repairDebug;       // for a first test on a device: 1 tints what was repaired, 2 leaves the frames untouched
+    bool repairOsd;         // with repair on: lay the OSD from /dev/fb0 over every frame sent (see osd_mix.h)
 } ViParams_t;
 
 typedef struct
