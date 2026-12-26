@@ -50,21 +50,26 @@ void repair_thread_setup(const char *name, int nice) {
         LOGW("breakup repair: thread %s runs at the normal priority", comm);
 }
 
-void repair_note_running(bool running) {
-    int fd;
+static void make_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
 
-    if (!running) {
-        if (unlink(REPAIR_ON_FILE) != 0 && errno != ENOENT)
-            LOGW("breakup repair: cannot remove " REPAIR_ON_FILE " (%s)", strerror(errno));
-        return;
-    }
-    fd = open(REPAIR_ON_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0)
-        LOGW("breakup repair: cannot write " REPAIR_ON_FILE " (%s)", strerror(errno));
+        LOGW("breakup repair: cannot write %s (%s)", path, strerror(errno));
     else
         close(fd);
 }
 
-bool repair_crashed_before(void) {
+void repair_note_running(bool running) {
+    if (running)
+        make_file(REPAIR_ON_FILE);
+    else if (unlink(REPAIR_ON_FILE) != 0 && errno != ENOENT)
+        LOGW("breakup repair: cannot remove " REPAIR_ON_FILE " (%s)", strerror(errno));
+}
+
+void repair_give_up(void) {
+    make_file(REPAIR_OFF_FILE);
+}
+
+bool repair_given_up(void) {
     return access(REPAIR_OFF_FILE, F_OK) == 0;
 }

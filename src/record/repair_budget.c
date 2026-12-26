@@ -3,7 +3,9 @@
 
 #include <string.h>
 
-#define SHARE_PERCENT 50 /* of the time between two frames the repair may use */
+/* Percent of the time between two frames. */
+#define SHARE_PERCENT  50 /* what the repair may use: beyond it, it does less */
+#define DANGER_PERCENT 75 /* for all work on a frame: beyond it, the pump could fall behind the input */
 
 /* Timestamps this far apart are taken as a frame rate (5 to 500 per second). */
 #define STEP_MIN_US       2000
@@ -16,17 +18,16 @@
 #define HOLD_MIN_FRAMES 8
 #define HOLD_MAX_FRAMES 60
 
-/* The work limit, as parts of the most a frame can ask for. */
-#define LIMIT_START     8   /* an eighth to begin with: enough for all but the worst breakup */
-#define LIMIT_LEAST     64  /* cut down to a 64th when a frame is over its budget, */
-#define LIMIT_DESPERATE 256 /* and to a 256th before the repair stops */
-#define ALLOW_BELOW     87  /* percent of its budget: a frame that took less, and was cut short, may do more */
-#define CALM_FRAMES     60  /* so many frames within the budget: allow more again, up to LIMIT_START */
+/* The work limit, in units (one is about 0.5 us on the goggles). The size of the picture does not matter
+   here: a larger one has more time per frame, but its clean frames need all of that. */
+#define WORK_START  17500 /* to begin with: enough for all but the worst breakup */
+#define WORK_LEAST  1000  /* half a millisecond: less would not be worth the comparing */
+#define ALLOW_BELOW 87    /* percent of its budget: a frame that took less, and was cut short, may do more */
+#define CALM_FRAMES 20    /* so many frames within the budget: allow more again, up to WORK_START */
 
-/* Strikes. A frame over its budget is worth 2, one within it takes 1 back. The second of two
-   in a row that took longer than a whole frame period is worth 10: the pump falls behind the
-   input. */
-#define STRIKE_OVER_BUDGET    2
+/* Strikes. A frame in danger is worth 2, any other takes 1 back. The second of two in a row that
+   took longer than a whole frame period is worth 10: the pump falls behind the input. */
+#define STRIKE_DANGER         2
 #define STRIKE_FALLING_BEHIND 10
 #define STRIKES_MAX           30
 #define STRIKES_AFTER_CUT     15
@@ -42,15 +43,15 @@ static int min_int(int a, int b) {
     return a < b ? a : b;
 }
 
-/* One part in `parts` of the most work, but at least 1 (0 would be no limit at all to the library). */
-static int part_of(const repair_budget *b, int parts) {
-    return max_int(b->most_work / parts, 1);
+/* The limit may not be 0: to the library that would be no limit at all. */
+static int start_limit(const repair_budget *b) {
+    return max_int(min_int(WORK_START, b->most_work), 1);
 }
 
 void repair_budget_init(repair_budget *b, int most_work) {
     memset(b, 0, sizeof *b);
     b->most_work = most_work;
-    b->work_limit = part_of(b, LIMIT_START);
+    b->work_limit = start_limit(b);
     b->pause_s = PAUSE_MIN_S;
 }
 
@@ -83,8 +84,10 @@ bool repair_budget_clock(repair_budget *b, uint64_t pts) {
 }
 
 bool repair_budget_paused(repair_budget *b, int64_t now_us) {
-    if (b->paused && now_us >= b->pause_end_us)
+    if (b->paused && now_us >= b->pause_end_us) {
         b->paused = false;
+        b->work_limit = start_limit(b); /* whatever took the time may be over; if not, it is cut again at once */
+    }
     return b->paused;
 }
 
@@ -110,58 +113,53 @@ static void allow_more_work(repair_budget *b, int most) {
 
 /* The last frame took too long: allow less work than it did, by as much as it was over its budget
    and a bit more. That is not enough where much of its time was not work, but then the next frame
-   is over by less, and so on. Not less than one part in `least` of the most, though. Returns false
-   if the frame did no more than that: then less work is not what helps. */
-static bool cut_work(repair_budget *b, const repair_cost *cost, int budget_us, int least) {
-    int floor = part_of(b, least), fits = cost->work;
+   is over by less, and so on. */
+static void cut_work(repair_budget *b, const repair_cost *cost, int budget_us) {
+    int fits = (int)((int64_t)cost->work * budget_us / cost->repair_us);
 
-    if (cost->work <= floor)
-        return false;
-    if (cost->repair_us > budget_us)
-        fits = (int)((int64_t)cost->work * budget_us / cost->repair_us);
-    b->work_limit = max_int(fits - fits / 8, floor);
-    return true;
+    if (cost->work > WORK_LEAST) /* else less work is not what helps */
+        b->work_limit = max_int(fits - fits / 8, WORK_LEAST);
 }
 
 /*
  * Most of a frame's cost is the same for every frame; what varies is the work on what looks
  * damaged. So after a frame that was over its budget the next ones may do less of that (blocks
- * that are left out are shown as received). Frames that are over again and again add up as
- * strikes. With too many, the repair first gives up more of the work, if there is any left to
- * give up, and only then stops for a while.
+ * that are left out are shown as received).
  *
  * The limit goes up again at once when a frame needed more and had time to spare. Otherwise it
  * creeps back while frames stay within their budget: at 1080p even a clean frame has little to
  * spare, and one burst of breakup must not leave the repair cut down for the rest of the flight.
+ *
+ * Being a little over the budget with the least work is no reason to stop: a repair that is off
+ * helps nobody, and the frames still arrive in time. Only frames that come close to the whole
+ * period, or go beyond it, add up as strikes, and enough of those stop the repair for a while.
  */
 int repair_budget_spent(repair_budget *b, const repair_cost *cost, int64_t now_us) {
-    int budget = b->period_us * SHARE_PERCENT / 100;
-    bool over_budget, over_period;
+    int budget = b->period_us * SHARE_PERCENT / 100, total = cost->repair_us + cost->other_us;
+    bool over_period = total > b->period_us;
     int pause_s;
 
     if (b->period_us == 0 || b->gaps > 0)
         return 0; /* the frame rate is not known yet, or in doubt: nothing to judge against */
 
-    over_budget = cost->repair_us > budget;
-    over_period = cost->repair_us + cost->other_us > b->period_us;
-    if (over_budget || over_period) {
-        b->strikes += over_period && b->last_over_period ? STRIKE_FALLING_BEHIND : STRIKE_OVER_BUDGET;
-        if (over_budget)
-            cut_work(b, cost, budget, LIMIT_LEAST);
+    if (cost->repair_us > budget) {
+        cut_work(b, cost, budget);
         b->calm = 0;
-    } else {
-        if (b->strikes > 0)
-            b->strikes--;
-        if (cost->limited && cost->repair_us < budget / 100 * ALLOW_BELOW)
-            allow_more_work(b, b->most_work);
-        else if (++b->calm >= CALM_FRAMES)
-            allow_more_work(b, max_int(b->work_limit, part_of(b, LIMIT_START)));
-    }
+    } else if (cost->limited && cost->repair_us < budget / 100 * ALLOW_BELOW)
+        allow_more_work(b, b->most_work);
+    else if (++b->calm >= CALM_FRAMES)
+        allow_more_work(b, max_int(b->work_limit, start_limit(b)));
+
+    if (total > b->period_us / 100 * DANGER_PERCENT)
+        b->strikes += over_period && b->last_over_period ? STRIKE_FALLING_BEHIND : STRIKE_DANGER;
+    else if (b->strikes > 0)
+        b->strikes--;
     b->last_over_period = over_period;
 
     if (b->strikes < STRIKES_MAX)
         return 0;
-    if (cut_work(b, cost, budget, LIMIT_DESPERATE)) {
+    if (cost->work > WORK_LEAST) { /* one last try, with next to no work */
+        b->work_limit = WORK_LEAST;
         b->strikes = STRIKES_AFTER_CUT;
         return 0;
     }

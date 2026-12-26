@@ -9,6 +9,7 @@
 # Exit status of the record program:
 #   0            told to quit (gogglecmd -rec quit): done
 #   1            an older one is still finishing (its lock is held): try again for a while
+#   3            it could not clean up after itself (repair_pump_needs_restart): start it again
 #   above 128    killed by a signal. By one that means a crash: start it again, not for ever.
 #                By any other (killall record): done.
 #
@@ -34,10 +35,10 @@ while true; do
 			exit 1
 		fi
 		;;
-	132 | 134 | 135 | 136 | 137 | 139) # SIGILL ABRT BUS FPE KILL (out of memory) SEGV
+	3 | 132 | 134 | 135 | 136 | 137 | 139) # SIGILL ABRT BUS FPE KILL (out of memory) SEGV
 		tries=0
 		crashes=$((crashes + 1))
-		echo "record.sh: record crashed (status $status, $crashes of $MAX_CRASHES)"
+		echo "record.sh: record crashed or gave up (status $status, $crashes of $MAX_CRASHES)"
 		if [ -e "$REPAIR_ON" ]; then
 			mv "$REPAIR_ON" "$REPAIR_OFF"
 			echo "record.sh: the breakup repair was running: it stays off until the next power cycle"

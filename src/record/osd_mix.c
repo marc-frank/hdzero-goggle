@@ -310,7 +310,7 @@ void osd_mix_rows(osd_mix *m, const uint8_t *rows, int pitch, int first_row, int
     /* rows already converted, and rows above the picture, are skipped */
     r = first_row > m->next_row ? first_row : m->next_row;
     for (; r < end; r += 2) {
-        const uint8_t *p0 = rows + (ptrdiff_t)(r - first_row) * pitch;
+        const uint8_t *p0 = rows + ((ptrdiff_t)r - first_row) * pitch;
         m->pixels += convert_pair(m, p0, p0 + pitch, r);
         m->next_row = r + 2;
     }

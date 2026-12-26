@@ -31,8 +31,10 @@ void repair_thread_setup(const char *name, int nice);
 /*
  * After a crash of the record program, script/record.sh starts it again. If REPAIR_ON_FILE
  * exists then, the repair was running, and is suspected: the script renames the file to
- * REPAIR_OFF_FILE, and the repair stays off for as long as that exists (/tmp is empty again
- * after a power cycle).
+ * REPAIR_OFF_FILE. The repair makes that file itself when it finds that it cannot work here. It
+ * stays off for as long as the file exists (/tmp is empty again after a power cycle), and the
+ * menu program (core/dvr.c), which looks for it too, has the OSD recorded without the repair's
+ * help from the next recording on.
  */
 #define REPAIR_ON_FILE  "/tmp/repair_breakup.on"
 #define REPAIR_OFF_FILE "/tmp/repair_breakup.off"
@@ -40,7 +42,10 @@ void repair_thread_setup(const char *name, int nice);
 /* Note that the repair runs, or that it was stopped in good order. */
 void repair_note_running(bool running);
 
-/* Did the record program crash while the repair was running, since power-on? */
-bool repair_crashed_before(void);
+/* The repair cannot work here: it stays off until the next power cycle. */
+void repair_give_up(void);
+
+/* Has it been given up since power-on, by that or by a crash while it ran? */
+bool repair_given_up(void);
 
 #endif

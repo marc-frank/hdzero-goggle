@@ -1,7 +1,7 @@
 /*
  * How much time the breakup repair may take: measures the frame rate from the frames'
- * timestamps, limits the repair's work when frames take too long, and stops the repair for a
- * while when that is not enough.
+ * timestamps, keeps the repair to half of the time between two frames by limiting its work, and
+ * stops it for a while when even with the least work the thread could fall behind the input.
  *
  * Only numbers go in and out: no threads, no clock of its own, no frames. Times are in
  * microseconds.
@@ -9,14 +9,13 @@
  *   for each frame:  repair_budget_clock, then repair_budget_paused,
  *                    and after a frame was repaired repair_budget_spent
  *
- *                 frames within the budget
- *                    .-----------.
- *                    v           |          too slow with the least work
- *     start ----> RUNNING -------'  ------------------------------------> PAUSED
- *                  |   ^  a frame over budget: allow less work              |
- *                  '---'                                                    |
- *                    ^                pause over (5 s, 10 s, .. 60 s)       |
- *                    '------------------------------------------------------'
+ *                  .---. over half of the time: allow less work
+ *                  |   | well within it: allow more
+ *                  v   |
+ *     start ----> RUNNING ----- again and again over three quarters ------> PAUSED
+ *                    ^          of the time, with the least work              |
+ *                    |                                                        |
+ *                    '----------- pause over (5 s, 10 s, .. 60 s) ------------'
  */
 #ifndef REPAIR_BUDGET_H
 #define REPAIR_BUDGET_H
@@ -32,7 +31,7 @@ typedef struct {
     int gaps;              /* frames in a row that came much later than period_us says */
     int work_limit;        /* units of work a frame may take (bk_set_work_limit) */
     int calm;              /* frames in a row within the budget, since the work limit last changed */
-    int strikes;           /* goes up when a frame took too long, down when not */
+    int strikes;           /* goes up when a frame took dangerously long, down when not */
     bool last_over_period; /* the frame before took longer than a whole frame period */
     bool paused;
     int64_t pause_end_us;

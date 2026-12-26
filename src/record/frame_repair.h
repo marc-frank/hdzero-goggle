@@ -27,7 +27,7 @@
 typedef struct {
     int debug;              /* [vi] repair_debug in record.conf, for a first test on a device: */
 #define REPAIR_DEBUG_TINT 1 /* repaired blocks are tinted, so a recording shows where */
-#define REPAIR_DEBUG_IDLE 2 /* frames go through untouched: the path alone, without the repair */
+#define REPAIR_DEBUG_IDLE 2 /* frames go through untouched: the path alone, without repair or OSD */
     bool osd;               /* [vi] repair_osd: lay the OSD over every frame */
 } repair_options;
 

@@ -536,7 +536,17 @@ static ERRORTYPE vi2venc_createVencChn(Vi2Venc_t* vv, ViParams_t* viParams, Venc
         MPPCallbackInfo cbInfo;
         cbInfo.cookie = (void*)vv;
         cbInfo.callback = (MPPCallbackFuncType)&MPPCallbackWrapper;
-        AW_MPI_VENC_RegisterCallback(mVeChn, &cbInfo);
+        ret = AW_MPI_VENC_RegisterCallback(mVeChn, &cbInfo);
+        if (ret != SUCCESS)
+        {
+            LOGE("venc callback error %x", ret);
+            if (vv->repairSink != REPAIR_PUMP_NO_SINK)
+            {
+                // the repair pump would never hear of the frames this encoder is done with
+                AW_MPI_VENC_DestroyChn(mVeChn);
+                return ret;
+            }
+        }
 
         if ( ((PT_H264 == mVencChnAttr.VeAttr.Type) || (PT_H265 == mVencChnAttr.VeAttr.Type))
             && ((VENC_RC_MODE_H264QPMAP == mVencChnAttr.RcAttr.mRcMode) || (VENC_RC_MODE_H265QPMAP == mVencChnAttr.RcAttr.mRcMode))
@@ -920,6 +930,8 @@ ERRORTYPE vi2venc_start(Vi2Venc_t* vv, vi2venc_threadProc proc)
 
 ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all)
 {
+    bool destroyed = true;
+
     LOGD("stop");
 
     vv->bExit = true;
@@ -941,8 +953,11 @@ ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all)
 
     if( vv->veChn >= 0 )
     {
+        ERRORTYPE ret = AW_MPI_VENC_StopRecvPic(vv->veChn);
         LOGD("stop venc");
-        AW_MPI_VENC_StopRecvPic(vv->veChn);
+        if( ret != SUCCESS ) {
+            LOGE("venc stop failed %x", ret);
+        }
     }
 
     if( vv->viChn >= 0 )
@@ -954,20 +969,24 @@ ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all)
 
     if( vv->veChn >= 0 )
     {
+        ERRORTYPE ret = AW_MPI_VENC_ResetChn(vv->veChn);        // hands back the frames it still has
         LOGD("destory venc");
-        if( AW_MPI_VENC_ResetChn(vv->veChn) != SUCCESS ) {      // hands back the frames it still has
-            LOGE("venc reset failed");
+        if( ret != SUCCESS ) {
+            LOGE("venc reset failed %x", ret);
         }
-        AW_MPI_VENC_DestroyChn(vv->veChn);
+        ret = AW_MPI_VENC_DestroyChn(vv->veChn);
+        if( ret != SUCCESS ) {
+            LOGE("venc destroy failed %x", ret);
+            destroyed = false;
+        }
         vv->veChn = MM_INVALID_CHN;
     }
 
-    // The encoder is gone, and with it its claim on any frame. (A frame that never went back to
-    // the input would have the library wait for it for ever.)
-    repair_pump_detach(vv->repairSink);
+    // once destroyed, the encoder has no claim on any frame any more
+    repair_pump_detach(vv->repairSink, destroyed);
     vv->repairSink = REPAIR_PUMP_NO_SINK;
 
-    if( all && (vv->viDev>=0) )
+    if( all && (vv->viDev>=0) && !repair_pump_needs_restart() )
     {
         AW_MPI_VI_DisableVipp(vv->viDev);
         AW_MPI_VI_DestoryVipp(vv->viDev);

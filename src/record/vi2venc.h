@@ -4,6 +4,8 @@
 extern "C" {
 #endif
 
+#include <stdatomic.h>
+
 #include <plat_type.h>
 #include <tsemaphore.h>
 
@@ -207,7 +209,7 @@ typedef struct Vi2Venc
 
     pthread_t   threadId;
     VENC_CHN    veChn;
-    bool        bExit;
+    atomic_bool bExit;          // set by the main thread, read by the encoder's
     VencParams_t veParams;
     uint8_t*    spsppsBuff;
 

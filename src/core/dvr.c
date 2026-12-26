@@ -14,6 +14,7 @@
 #include "core/settings.h"
 #include "driver/hardware.h"
 #include "record/record_definitions.h"
+#include "record/repair_sys.h"
 #include "ui/page_common.h"
 #include "util/sdcard.h"
 #include "util/system.h"
@@ -85,12 +86,20 @@ static bool dvr_can_repair_breakup(video_resolution_t fmt) {
         return true;
 #if defined(HDZGOGGLE) || defined(HDZGOGGLE2)
     case VR_1080P30:
-    case VR_1080P24:
         return true;
+        // Not 1080p24: upstream has it recorded at 50 frames per second, so each picture seems to
+        // reach the recorder twice. A clean 1080p frame needs about 16 ms, not the 10 ms that
+        // half of that time would be.
 #endif
     default:
         return false;
     }
+}
+
+// Has the record program given the repair up, or crashed while it ran? It stays off then until the
+// next power cycle, so the OSD has to get into the recording the usual way.
+static bool dvr_repair_given_up(void) {
+    return access(REPAIR_OFF_FILE, F_OK) == 0;
 }
 
 static void dvr_put_vi_flag(const char *key, bool on) {
@@ -106,8 +115,8 @@ static void dvr_put_vi_flag(const char *key, bool on) {
 // "Record OSD" says: an OSD digit that changes would look like breakup. The FPGA then lays the
 // OSD over the screens only. With "Record OSD" on, the record program puts it back into the
 // recording and the stream after the repair (repair_osd), from the OSD this program draws into
-// /dev/fb0. "Record OSD" is read here, so a change to it takes effect at the next switch of
-// source or camera mode. When the repair goes off, "Record OSD" applies to the FPGA again; the
+// /dev/fb0. "Record OSD" is read here, so a change to it takes effect when the menu is left.
+// When the repair goes off, "Record OSD" applies to the FPGA again; the
 // menu and HDMI in set the register their own way (Display_UI_init, Source_HDMI_in), and keep
 // what they set.
 static void dvr_put_repair(bool on) {
@@ -137,6 +146,7 @@ void dvr_repair_off(void) {
 // video input config
 static void dvr_put_vi_conf(video_resolution_t fmt, bool repair) {
     pthread_mutex_lock(&dvr_mutex);
+    repair = repair && !dvr_repair_given_up();
     dvr_put_repair(repair);
     switch (fmt) {
     case VR_720P50:
@@ -410,6 +420,8 @@ void dvr_cmd(osd_dvr_cmd_t cmd) {
 
     if (start_rec) {
         if (!dvr_is_recording && !sdcard_is_full()) {
+            if (dvr_repair_given_up()) // perhaps since the last switch of source or camera mode
+                dvr_put_repair(false);
             dvr_update_record_conf();
             if (g_sdcard_ready) {
                 dvr_is_recording = true;

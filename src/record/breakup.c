@@ -1442,8 +1442,11 @@ static void plan_parts(bk_state *s) {
     whole->mb_hi = s->mb_rows;
     whole->judge_lo = top->judge_hi;
     whole->judge_hi = bottom->judge_lo;
-    top->work_left = mini(limit, limit * h / s->rows + 1); /* (no overflow: see bk_most_work) */
-    bottom->work_left = limit - top->work_left;
+    /* Each its share by the rows it judges. The rest is for those around the seam, the middle of the
+     * picture, with whatever the halves leave (join_parts): judged last, they would otherwise get nothing
+     * when both halves are badly damaged. (No overflow: see bk_most_work.) */
+    top->work_left = limit * top->judge_hi / s->rows;
+    bottom->work_left = limit * (bottom->judge_hi - bottom->judge_lo) / s->rows;
     top->flagged = s->flagged;
     top->let_go = s->let_go;
     bottom->flagged = s->flagged + h * s->cols; /* each part has at most its own blocks in its lists */

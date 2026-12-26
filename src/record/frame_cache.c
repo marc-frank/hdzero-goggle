@@ -28,7 +28,8 @@ void frame_cache_close(int fd) {
 bool frame_cache_flush(int fd, const void *start, size_t size) {
     sunxi_cache_range range;
 
+    /* addresses: the sum may pass the largest long, which is no overflow for an unsigned one */
     range.start = (long)start;
-    range.end = range.start + (long)size;
+    range.end = (long)((unsigned long)start + size);
     return ioctl(fd, ION_IOC_SUNXI_FLUSH_RANGE, &range) == 0;
 }

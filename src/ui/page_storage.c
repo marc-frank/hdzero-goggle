@@ -287,8 +287,10 @@ static repair_codes_t page_storage_repair_sd() {
                     } else {
                         if (exit_code == 1) {
                             status = RPC_SUCCESS_CARD_FIXED;
-                        } else {
+                        } else if (exit_code == 0) {
                             status = RPC_SUCCESS_NO_CHANGES;
+                        } else { // it could not run, or the card was still in use (chkfixsd.sh)
+                            status = RPC_ERR_PROCESS_DID_NOT_START;
                         }
                         system_exec(shell_move_files);
                     }

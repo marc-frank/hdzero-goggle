@@ -117,14 +117,17 @@ static int lay_osd(frame_repair *r, const VIDEO_FRAME_S *f) {
 }
 
 /* Without the flush, an encoder may miss what the CPU wrote and the CPU may read an old
-   picture: when it is refused, frames are left alone from then on. Returns false then. */
+   picture: when it is refused, no frame is read or written from then on. Returns false then. */
 static bool flush(frame_repair *r, const VIDEO_FRAME_S *f) {
     size_t luma = (size_t)f->mWidth * f->mHeight;
 
     if (frame_cache_flush(r->cache, f->mpVirAddr[0], luma) && frame_cache_flush(r->cache, f->mpVirAddr[1], luma / 2))
         return true;
-    LOGE("breakup repair: cache flush refused (%s): frames pass through unrepaired%s", strerror(errno),
-         r->osd != NULL ? " and without the OSD" : "");
+    if (r->writable) {
+        LOGE("breakup repair: cache flush refused (%s): frames pass through unrepaired%s", strerror(errno),
+             r->osd != NULL ? " and without the OSD" : "");
+        repair_give_up();
+    }
     r->writable = false;
     stop_repair(r);
     stop_osd(r);
@@ -151,7 +154,7 @@ static int finish_waiting(frame_repair *r) {
     }
     if (r->osd != NULL && writable && (r->waiting.cached || flush(r, f))) /* (the flush: see repair) */
         osd_us = lay_osd(r, f);
-    if (r->waiting.cached && r->writable)
+    if (r->waiting.cached) /* (even if one was refused before: this one is owed) */
         flush(r, f);
     return osd_us;
 }
@@ -168,7 +171,8 @@ static bool known_layout(const VIDEO_FRAME_S *f) {
     /* The vendor library puts the size of the plane into mStride (0x1fa400 for a 1080p luma
        plane, 1920 x 1080), not the length of a row; a library that puts the row length there is
        fine, too. Anything else means rows with padding, which 1280 and 1920 do not need. */
-    return f->mStride[0] == 0 || f->mStride[0] == f->mWidth || f->mStride[0] >= plane;
+    return (f->mStride[0] == 0 || f->mStride[0] == f->mWidth || f->mStride[0] >= plane) &&
+           (f->mStride[1] == 0 || f->mStride[1] == f->mWidth || f->mStride[1] >= plane / 2);
 }
 
 static void start_repair(frame_repair *r) {
@@ -214,17 +218,22 @@ static void start_picture(frame_repair *r, const VIDEO_FRAME_S *f) {
     r->writable = known_layout(f);
     if (!r->writable) {
         LOGE("breakup repair: a picture layout this code does not know: frames pass through unrepaired and without the OSD");
+        repair_give_up();
+        return;
+    }
+    if (r->options.debug == REPAIR_DEBUG_IDLE) {
+        LOGW("breakup repair: repair_debug=%d, frames pass through untouched%s", r->options.debug,
+             r->options.osd ? ", without the OSD" : "");
         return;
     }
     if (r->options.osd) {
         r->osd = osd_reader_start((int)f->mWidth, (int)f->mHeight, f->mPixelFormat == MM_PIXEL_FORMAT_YVU_SEMIPLANAR_420);
-        if (r->osd == NULL)
+        if (r->osd == NULL) {
             LOGE("breakup repair: frames go out without the OSD");
+            repair_give_up(); /* the next recording has it, without the repair */
+        }
     }
-    if (r->options.debug == REPAIR_DEBUG_IDLE)
-        LOGW("breakup repair: repair_debug=%d, frames pass through untouched", r->options.debug);
-    else
-        start_repair(r);
+    start_repair(r);
 }
 
 /* ---- the repair -------------------------------------------------------------------------- */
@@ -235,8 +244,10 @@ static bool can_repair(frame_repair *r, const VIDEO_FRAME_S *f) {
         return false;
     /* what the vendor library does once the input has been enabled a second time */
     if (f->mpVirAddr[0] == NULL || f->mpVirAddr[1] == NULL) {
-        if (!r->said_no_address)
+        if (!r->said_no_address) {
             LOGE("breakup repair: frames arrive without addresses: they pass through unrepaired");
+            repair_give_up();
+        }
         r->said_no_address = true;
         return false;
     }

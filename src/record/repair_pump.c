@@ -4,6 +4,7 @@
 #include "repair_sys.h"
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -11,7 +12,7 @@
 #include <media/mpi_venc.h>
 #include <media/mpi_vi.h>
 
-#define MAX_SINKS 2 /* the DVR and the WiFi stream */
+#define MAX_SINKS 4 /* the DVR and the WiFi stream, and as many again that refused to be destroyed */
 #define MAX_HELD  8 /* the input has 7 buffers: no more frames than that can be out */
 
 /* Frames one encoder may hold at once: one to encode, one queued. It gets the next one when it
@@ -26,7 +27,7 @@
 #define BACKOFF_FIRST_US   1000    /* the rest after a fetch that failed at once; doubled each time, */
 #define BACKOFF_MAX_US     100000  /* up to this */
 #define FAILURES_TO_REPORT 10      /* this many of those in a row are worth a line */
-#define LOG_FRAMES         600     /* a line with figures every so many frames */
+#define LOG_FRAMES         600     /* a line with figures every so many frames fetched */
 
 /*
  * An encoder that is fed by hand keeps the frame after AW_MPI_VENC_SendFrame and hands it back
@@ -40,6 +41,7 @@ typedef struct {
     bool used;
     unsigned out; /* one bit per sink that still holds it */
     bool late;    /* out for so long that the log already says so */
+    bool refused; /* the input did not take it back, which the log already says */
     int64_t since_us;
 } held_frame;
 
@@ -47,6 +49,7 @@ typedef enum {
     SINK_FREE,     /* nobody's */
     SINK_ATTACHED, /* belongs to an encoder that gets no frames: not yet, or no more */
     SINK_FED,
+    SINK_LOST, /* its encoder could not be destroyed, and may still have frames */
 } sink_state;
 
 typedef struct {
@@ -76,6 +79,7 @@ static struct {
     repair_options options;
     frame_repair *repair;
     bool running;
+    bool needs_restart;
     pthread_t thread;
 } pump = {
     .send_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -105,48 +109,72 @@ void repair_pump_frame_back(VENC_CHN chn, const VIDEO_FRAME_INFO_S *frame) {
     pthread_mutex_unlock(&pump.lock);
 }
 
-static void release_frame(VIDEO_FRAME_INFO_S *frame) {
-    AW_S32 err = AW_MPI_VI_ReleaseFrame(pump.dev, pump.chn, frame);
+/* Keep a frame here until the sinks in `out` have returned it; with none, until the next give_back.
+   Call with pump.lock held. */
+static void hold(const VIDEO_FRAME_INFO_S *frame, unsigned out) {
+    int i = 0;
 
-    if (err != SUCCESS) /* that is one buffer less for the input */
-        LOGE("breakup repair: the input does not take frame %u back (%x)", frame->mId, (unsigned)err);
+    while (i < MAX_HELD && pump.held[i].used)
+        i++;
+    if (i == MAX_HELD) /* the input has fewer buffers than that: the bookkeeping here is wrong */
+        abort();       /* (it would end in a hang or a torn picture; this way record.sh starts afresh) */
+    pump.held[i].frame = *frame;
+    pump.held[i].out = out;
+    pump.held[i].since_us = repair_now_us();
+    pump.held[i].late = pump.held[i].refused = false;
+    pump.held[i].used = true;
 }
 
 /*
  * Give every frame that all encoders have returned back to the video input. A frame an encoder
- * still has stays out, however long. Returns how many are still out.
+ * still has stays out, however long, and so does one the input does not take: it is offered again
+ * the next time. Returns how many are still out.
  */
 static int give_back(void) {
-    VIDEO_FRAME_INFO_S done[MAX_HELD];
-    int nb_done = 0, still_out = 0, i;
     int64_t now_us = repair_now_us();
-    unsigned late_id = 0, late_out = 0;
+    int still_out = 0, i;
 
-    pthread_mutex_lock(&pump.lock);
     for (i = 0; i < MAX_HELD; i++) {
         held_frame *held = &pump.held[i];
+        AW_S32 err;
+        unsigned out;
 
-        if (!held->used)
+        if (!held->used) /* only this thread changes `used`, and everything else once `out` is 0 */
             continue;
-        if (held->out == 0) {
-            done[nb_done++] = held->frame;
-            held->used = false;
+        pthread_mutex_lock(&pump.lock);
+        out = held->out;
+        pthread_mutex_unlock(&pump.lock);
+
+        if (out != 0) {
+            still_out++;
+            if (!held->late && now_us - held->since_us > FRAME_LATE_US) {
+                held->late = true;
+                LOGW("breakup repair: frame %u has been out for over %d ms (encoders: bits %x)", held->frame.mId,
+                     FRAME_LATE_US / 1000, out);
+            }
             continue;
         }
-        still_out++;
-        if (!held->late && now_us - held->since_us > FRAME_LATE_US) {
-            held->late = true;
-            late_id = held->frame.mId;
-            late_out = held->out;
+        err = AW_MPI_VI_ReleaseFrame(pump.dev, pump.chn, &held->frame);
+        if (err != SUCCESS) {
+            still_out++;
+            if (!held->refused)
+                LOGE("breakup repair: the input does not take frame %u back (%x)", held->frame.mId, (unsigned)err);
+            held->refused = true;
+            continue;
         }
+        pthread_mutex_lock(&pump.lock);
+        held->used = false;
+        pthread_mutex_unlock(&pump.lock);
     }
-    pthread_mutex_unlock(&pump.lock);
-
-    if (late_out != 0)
-        LOGW("breakup repair: frame %u has been out for over %d ms (encoders: bits %x)", late_id, FRAME_LATE_US / 1000, late_out);
-    for (i = 0; i < nb_done; i++)
-        release_frame(&done[i]);
     return still_out;
+}
+
+/* A frame no encoder gets goes straight back. */
+static void let_go(const VIDEO_FRAME_INFO_S *frame) {
+    pthread_mutex_lock(&pump.lock);
+    hold(frame, 0);
+    pthread_mutex_unlock(&pump.lock);
+    give_back();
 }
 
 /*
@@ -179,10 +207,20 @@ static bool anyone_takes(void) {
     return any;
 }
 
+static bool anyone_fed(void) {
+    bool any = false;
+    int i;
+
+    pthread_mutex_lock(&pump.lock);
+    for (i = 0; i < MAX_SINKS; i++)
+        any = any || pump.sinks[i].state == SINK_FED;
+    pthread_mutex_unlock(&pump.lock);
+    return any;
+}
+
 /* Send a frame to every encoder that takes one now. With no taker, the next give_back returns
    it to the input. */
 static void send_frame(VIDEO_FRAME_INFO_S *frame) {
-    held_frame *slot = NULL;
     VENC_CHN chns[MAX_SINKS];
     unsigned out;
     int i;
@@ -197,23 +235,9 @@ static void send_frame(VIDEO_FRAME_INFO_S *frame) {
         if (pump.sinks[i].state == SINK_FED && (out & (1u << i)) == 0)
             pump.sinks[i].missed++;
     }
-    for (i = 0; i < MAX_HELD && slot == NULL; i++)
-        if (!pump.held[i].used)
-            slot = &pump.held[i];
-    if (slot != NULL) {
-        slot->frame = *frame;
-        slot->out = out;
-        slot->late = false;
-        slot->since_us = repair_now_us();
-        slot->used = true;
-    }
+    hold(frame, out);
     pthread_mutex_unlock(&pump.lock);
 
-    if (slot == NULL) { /* cannot happen: there are more slots than the input has buffers */
-        LOGE("breakup repair: more frames out than the input has buffers");
-        release_frame(frame);
-        out = 0;
-    }
     for (i = 0; i < MAX_SINKS; i++)
         if ((out & (1u << i)) != 0 && AW_MPI_VENC_SendFrame(chns[i], frame, 0) != SUCCESS)
             repair_pump_frame_back(chns[i], frame); /* it will not hand back what it did not take */
@@ -231,7 +255,8 @@ static bool stopping(void) {
     return stop;
 }
 
-/* The frame that waits for its next one goes out after all, if it has waited long enough. */
+/* The frame that waits for its next one goes out after all, if it has waited long enough. With every
+   encoder behind that means back to the input, which is short of buffers by then. */
 static void send_overdue(void) {
     VIDEO_FRAME_INFO_S ready;
 
@@ -259,7 +284,7 @@ static void after_failed_fetch(AW_S32 err, bool at_once, int *failures) {
     usleep((useconds_t)(us < BACKOFF_MAX_US ? us : BACKOFF_MAX_US));
 }
 
-static void log_figures(unsigned let_go) {
+static void log_figures(unsigned nobody_took) {
     unsigned missed[MAX_SINKS];
     VENC_CHN chns[MAX_SINKS];
     int i;
@@ -273,8 +298,8 @@ static void log_figures(unsigned let_go) {
     pthread_mutex_unlock(&pump.lock);
 
     frame_repair_log(pump.repair);
-    if (let_go != 0)
-        LOGW("breakup repair: every encoder was behind: %u frames let go", let_go);
+    if (nobody_took != 0)
+        LOGW("breakup repair: every encoder was behind: %u frames let go", nobody_took);
     for (i = 0; i < MAX_SINKS; i++)
         if (missed[i] != 0)
             LOGW("breakup repair: encoder %d was behind and missed %u frames", chns[i], missed[i]);
@@ -282,7 +307,7 @@ static void log_figures(unsigned let_go) {
 
 static void *pump_main(void *arg) {
     VIDEO_FRAME_INFO_S frame, ready;
-    unsigned frames = 0, let_go = 0;
+    unsigned frames = 0, nobody_took = 0;
     int failures = 0;
 
     (void)arg;
@@ -302,39 +327,51 @@ static void *pump_main(void *arg) {
         }
         failures = 0;
         give_back();
+        if (++frames > LOG_FRAMES) {
+            log_figures(nobody_took);
+            frames = 1;
+            nobody_took = 0;
+        }
 
         if (!anyone_takes()) {
             /* Every encoder is behind: this frame is not worth repairing. The one that waits
-               stays, and goes out with the next frame an encoder takes, but is not that one's
-               past any more. */
-            release_frame(&frame);
+               stays for a while, and goes out with the next frame an encoder takes, but is not
+               that one's past any more. (Before the first encoder is fed, that is no news.) */
+            let_go(&frame);
             frame_repair_skipped(pump.repair);
-            let_go++;
+            nobody_took += anyone_fed() ? 1 : 0;
             send_overdue();
             continue;
         }
         if (frame_repair_push(pump.repair, &frame, &ready))
             send_frame(&ready);
-        if (++frames >= LOG_FRAMES) {
-            log_figures(let_go);
-            frames = let_go = 0;
-        }
     }
 
     /* every encoder has been stopped and emptied by now: all frames go back to the input */
     if (frame_repair_take(pump.repair, &ready))
-        release_frame(&ready);
-    if (give_back() != 0)
-        LOGE("breakup repair: frames are still out");
+        let_go(&ready);
+    give_back();
+    if (frames != 0)
+        log_figures(nobody_took);
     LOGD("breakup repair: pump stopped");
     return NULL;
 }
 
 /* ---- starting and stopping (the main thread) ----------------------------------------------- */
 
-static void close_input(void) {
+/* Something of the media library's could not be taken down. Ending the program does that. */
+static void ask_for_restart(const char *why) {
+    LOGE("breakup repair: %s: this program must start again, and the repair stays off", why);
+    pump.needs_restart = true;
+    repair_give_up();
+}
+
+static void close_input(int still_out) {
     AW_MPI_VI_DisableVirChn(pump.dev, pump.chn);
-    AW_MPI_VI_DestoryVirChn(pump.dev, pump.chn);
+    if (still_out != 0) /* destroying it would wait for them, without a time limit */
+        ask_for_restart("frames never came back");
+    else if (AW_MPI_VI_DestoryVirChn(pump.dev, pump.chn) != SUCCESS)
+        ask_for_restart("the input channel cannot be destroyed");
     pump.chn = MM_INVALID_CHN;
 }
 
@@ -356,35 +393,35 @@ static bool open_input(void) {
     err = AW_MPI_VI_EnableVirChn(pump.dev, chn);
     if (err != SUCCESS) {
         LOGE("breakup repair: input channel %d does not start (%x)", chn, (unsigned)err);
-        close_input();
+        close_input(0);
         return false;
     }
     return true;
 }
 
 static bool start_pump(VI_DEV dev, const repair_options *options) {
-    if (repair_crashed_before()) {
-        LOGE("breakup repair: stays off until the next power cycle: the program crashed while it ran (" REPAIR_OFF_FILE ")");
+    if (repair_given_up() || pump.needs_restart) {
+        LOGE("breakup repair: stays off until the next power cycle: it failed, or the program crashed while it ran (" REPAIR_OFF_FILE ")");
         return false;
     }
+    repair_note_running(true); /* before anything that could crash */
     pump.dev = dev;
     pump.options = *options;
     pump.stop = false;
     pump.repair = frame_repair_create(options);
-    if (pump.repair == NULL)
-        return false;
-    if (open_input()) {
+    if (pump.repair != NULL && open_input()) {
         int err = repair_thread_start(&pump.thread, pump_main, NULL);
         if (err == 0) {
             pump.running = true;
-            repair_note_running(true);
             return true;
         }
         LOGE("breakup repair: no thread (%s)", strerror(err));
-        close_input();
+        close_input(0);
     }
     frame_repair_destroy(pump.repair);
     pump.repair = NULL;
+    repair_note_running(false);
+    repair_give_up(); /* so that the menu program has the OSD recorded its own way again */
     return false;
 }
 
@@ -394,7 +431,11 @@ static void stop_pump(void) {
     pthread_mutex_unlock(&pump.lock);
     pthread_join(pump.thread, NULL);
     pump.running = false;
-    close_input();
+    close_input(give_back()); /* (the pump's thread is gone: this one may) */
+    pthread_mutex_lock(&pump.lock); /* an encoder that could not be destroyed may still hand frames back */
+    memset(pump.held, 0, sizeof pump.held);
+    memset(pump.sinks, 0, sizeof pump.sinks); /* from now on what it says is ignored */
+    pthread_mutex_unlock(&pump.lock);
     frame_repair_destroy(pump.repair);
     pump.repair = NULL;
     pump.dev = MM_INVALID_DEV;
@@ -440,22 +481,36 @@ void repair_pump_unfeed(int sink) {
     pthread_mutex_unlock(&pump.send_lock);
 }
 
-void repair_pump_detach(int sink) {
+void repair_pump_detach(int sink, bool destroyed) {
     bool last = true;
     int i;
 
     if (sink == REPAIR_PUMP_NO_SINK)
         return;
+    if (!destroyed)
+        ask_for_restart("an encoder cannot be destroyed");
     pthread_mutex_lock(&pump.lock);
-    for (i = 0; i < MAX_HELD; i++)
-        pump.held[i].out &= ~(1u << (sink - 1)); /* after its reset it holds nothing, whatever it has said */
-    pump.sinks[sink - 1].state = SINK_FREE;
+    if (destroyed)
+        for (i = 0; i < MAX_HELD; i++)
+            pump.held[i].out &= ~(1u << (sink - 1)); /* it has nothing any more, whatever it has said */
+    pump.sinks[sink - 1].state = destroyed ? SINK_FREE : SINK_LOST;
     for (i = 0; i < MAX_SINKS; i++)
-        last = last && pump.sinks[i].state == SINK_FREE;
+        last = last && (pump.sinks[i].state == SINK_FREE || pump.sinks[i].state == SINK_LOST);
     pthread_mutex_unlock(&pump.lock);
     if (last)
         stop_pump();
 }
+
+bool repair_pump_needs_restart(void) {
+    return pump.needs_restart;
+}
+
+#ifdef REPAIR_SIMULATOR
+/* The program has been started again (the simulator's idea of it). */
+void repair_pump_forget(void) {
+    pump.needs_restart = false;
+}
+#endif
 
 bool repair_pump_runs_on(VI_DEV dev) {
     return pump.running && pump.dev == dev;
