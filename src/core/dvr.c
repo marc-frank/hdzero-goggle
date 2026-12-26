@@ -24,6 +24,10 @@ bool record_pending = false;
 
 static time_t dvr_recording_start = 0;
 static pthread_mutex_t dvr_mutex;
+static bool osd_held_back = false; // the FPGA leaves the OSD out of the recorder's picture (dvr_put_repair)
+
+static void dvr_put_repair(bool on);
+static bool dvr_repair_given_up(void);
 
 ///////////////////////////////////////////////////////////////////
 //-1=error;
@@ -44,6 +48,13 @@ void dvr_update_status() {
             record_pending = false;
             sleep(2);                         // wait for record process
         }
+    }
+    // The record program touches no frame any more: whatever is being recorded or streamed gets its
+    // OSD the usual way again.
+    if (osd_held_back && dvr_repair_given_up()) {
+        LOGW("breakup repair: given up by the record program");
+        dvr_put_repair(false);
+        sync();
     }
     pthread_mutex_unlock(&dvr_mutex);
 }
@@ -97,7 +108,7 @@ static bool dvr_can_repair_breakup(video_resolution_t fmt) {
 }
 
 // Has the record program given the repair up, or crashed while it ran? It stays off then until the
-// next power cycle, so the OSD has to get into the recording the usual way.
+// next power cycle.
 static bool dvr_repair_given_up(void) {
     return access(REPAIR_OFF_FILE, F_OK) == 0;
 }
@@ -120,8 +131,6 @@ static void dvr_put_vi_flag(const char *key, bool on) {
 // menu and HDMI in set the register their own way (Display_UI_init, Source_HDMI_in), and keep
 // what they set.
 static void dvr_put_repair(bool on) {
-    static bool osd_held_back = false;
-
     if (on) {
         Display_Osd(false);
         osd_held_back = true;
@@ -420,8 +429,6 @@ void dvr_cmd(osd_dvr_cmd_t cmd) {
 
     if (start_rec) {
         if (!dvr_is_recording && !sdcard_is_full()) {
-            if (dvr_repair_given_up()) // perhaps since the last switch of source or camera mode
-                dvr_put_repair(false);
             dvr_update_record_conf();
             if (g_sdcard_ready) {
                 dvr_is_recording = true;

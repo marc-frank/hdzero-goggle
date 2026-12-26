@@ -12,8 +12,8 @@
  *
  * One encoder's way through the pump, always from the same thread (the program's main thread):
  *
- *     repair_pump_attach     while it is set up. All that can fail happens here: if it does, the
- *                            encoder can still get an input channel of its own.
+ *     repair_pump_attach     while it is set up. All of the pump's that can fail happens here: if it
+ *                            does, the encoder can still get an input channel of its own.
  *     repair_pump_feed       once it receives pictures
  *     repair_pump_unfeed     before it stops
  *     (the encoder is stopped and reset: it hands back the frames it still has)

@@ -431,7 +431,7 @@ static void stop_pump(void) {
     pthread_mutex_unlock(&pump.lock);
     pthread_join(pump.thread, NULL);
     pump.running = false;
-    close_input(give_back()); /* (the pump's thread is gone: this one may) */
+    close_input(give_back());       /* (the pump's thread is gone: this one may) */
     pthread_mutex_lock(&pump.lock); /* an encoder that could not be destroyed may still hand frames back */
     memset(pump.held, 0, sizeof pump.held);
     memset(pump.sinks, 0, sizeof pump.sinks); /* from now on what it says is ignored */

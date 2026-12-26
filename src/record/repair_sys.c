@@ -1,8 +1,11 @@
 /* See repair_sys.h. */
 #include "repair_sys.h"
 
+#include "record_definitions.h"
+
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -72,4 +75,28 @@ void repair_give_up(void) {
 
 bool repair_given_up(void) {
     return access(REPAIR_OFF_FILE, F_OK) == 0;
+}
+
+/* In a signal handler: only calls that are allowed there (no log, no stdio). */
+static void time_is_up(int sig) {
+    static const char said[] = "breakup repair: the media library hangs: this program ends here, and starts again without the repair\r\n";
+    int fd = open(REPAIR_OFF_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644); /* (nothing to be done if that fails) */
+
+    (void)sig;
+    (void)fd;
+    if (write(STDOUT_FILENO, said, sizeof said - 1) < 0)
+        _exit(REC_exitRESTART); /* (nobody to tell) */
+    _exit(REC_exitRESTART);
+}
+
+void repair_watchdog(unsigned seconds) {
+    struct sigaction action;
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = time_is_up;
+    sigemptyset(&action.sa_mask);
+    if (seconds != 0 && sigaction(SIGALRM, &action, NULL) != 0)
+        LOGW("breakup repair: no watchdog (%s)", strerror(errno));
+    else
+        alarm(seconds);
 }

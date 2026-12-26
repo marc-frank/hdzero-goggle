@@ -31,10 +31,10 @@ void repair_thread_setup(const char *name, int nice);
 /*
  * After a crash of the record program, script/record.sh starts it again. If REPAIR_ON_FILE
  * exists then, the repair was running, and is suspected: the script renames the file to
- * REPAIR_OFF_FILE. The repair makes that file itself when it finds that it cannot work here. It
- * stays off for as long as the file exists (/tmp is empty again after a power cycle), and the
- * menu program (core/dvr.c), which looks for it too, has the OSD recorded without the repair's
- * help from the next recording on.
+ * REPAIR_OFF_FILE. The repair makes that file itself when it finds that it cannot work here. For
+ * as long as the file exists (/tmp is empty again after a power cycle) no frame is touched, also
+ * not by a repair that runs already; and the menu program (core/dvr.c), which looks for it every
+ * second or so, has the FPGA put the OSD into the recorder's picture again.
  */
 #define REPAIR_ON_FILE  "/tmp/repair_breakup.on"
 #define REPAIR_OFF_FILE "/tmp/repair_breakup.off"
@@ -47,5 +47,13 @@ void repair_give_up(void);
 
 /* Has it been given up since power-on, by that or by a crash while it ran? */
 bool repair_given_up(void);
+
+/*
+ * For calls of the media library that can wait for ever, such as stopping an encoder whose thread
+ * hangs. Unless called again within so many seconds, with 0 or a new time, the program gives the
+ * repair up and ends on the spot with REC_exitRESTART; script/record.sh starts it again. Without
+ * that it would stand still, with the recording's file open, until the next power cycle.
+ */
+void repair_watchdog(unsigned seconds);
 
 #endif

@@ -23,7 +23,7 @@
 #define WORK_START  17500 /* to begin with: enough for all but the worst breakup */
 #define WORK_LEAST  1000  /* half a millisecond: less would not be worth the comparing */
 #define ALLOW_BELOW 87    /* percent of its budget: a frame that took less, and was cut short, may do more */
-#define CALM_FRAMES 20    /* so many frames within the budget: allow more again, up to WORK_START */
+#define CALM_FRAMES 20    /* so many frames that did not take too long for their work: allow more again, up to WORK_START */
 
 /* Strikes. A frame in danger is worth 2, any other takes 1 back. The second of two in a row that
    took longer than a whole frame period is worth 10: the pump falls behind the input. */
@@ -111,14 +111,13 @@ static void allow_more_work(repair_budget *b, int most) {
     b->calm = 0;
 }
 
-/* The last frame took too long: allow less work than it did, by as much as it was over its budget
-   and a bit more. That is not enough where much of its time was not work, but then the next frame
-   is over by less, and so on. */
+/* The last frame took too long, and did more than the least work: allow less than it did, by as much as
+   it was over its budget and a bit more. That is not enough where much of its time was not work, but
+   then the next frame is over by less, and so on. */
 static void cut_work(repair_budget *b, const repair_cost *cost, int budget_us) {
     int fits = (int)((int64_t)cost->work * budget_us / cost->repair_us);
 
-    if (cost->work > WORK_LEAST) /* else less work is not what helps */
-        b->work_limit = max_int(fits - fits / 8, WORK_LEAST);
+    b->work_limit = max_int(fits - fits / 8, WORK_LEAST);
 }
 
 /*
@@ -127,8 +126,9 @@ static void cut_work(repair_budget *b, const repair_cost *cost, int budget_us) {
  * that are left out are shown as received).
  *
  * The limit goes up again at once when a frame needed more and had time to spare. Otherwise it
- * creeps back while frames stay within their budget: at 1080p even a clean frame has little to
- * spare, and one burst of breakup must not leave the repair cut down for the rest of the flight.
+ * creeps back while frames stay within their budget, or are over it with next to no work: at 1080p
+ * even a clean frame has little to spare, or none, and one burst of breakup must not leave the
+ * repair cut down for the rest of the flight.
  *
  * Being a little over the budget with the least work is no reason to stop: a repair that is off
  * helps nobody, and the frames still arrive in time. Only frames that come close to the whole
@@ -142,7 +142,7 @@ int repair_budget_spent(repair_budget *b, const repair_cost *cost, int64_t now_u
     if (b->period_us == 0 || b->gaps > 0)
         return 0; /* the frame rate is not known yet, or in doubt: nothing to judge against */
 
-    if (cost->repair_us > budget) {
+    if (cost->repair_us > budget && cost->work > WORK_LEAST) {
         cut_work(b, cost, budget);
         b->calm = 0;
     } else if (cost->limited && cost->repair_us < budget / 100 * ALLOW_BELOW)

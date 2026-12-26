@@ -964,6 +964,8 @@ void main_loop(RecordContext_t *recCtx) {
 }
 
 int main(int argc, char *argv[]) {
+    int status = REC_exitRESTART; // unless told to quit
+
     show_version(argc, argv);
 
     LOGD("record start ...");
@@ -1020,6 +1022,7 @@ int main(int argc, char *argv[]) {
     avshare_init();
 
     main_loop(&recCtx);
+    status = 0;
 
 failed:
     LOGD("exit ...");
@@ -1028,7 +1031,7 @@ failed:
     if (recCtx.aa != NULL) {
         record_stop(&recCtx);
         live_stop(&recCtx);
-        exit_if_stuck(&recCtx, 0);
+        exit_if_stuck(&recCtx, status);
         if (recCtx.ao != NULL) {
             ai2ao_deinitSys(recCtx.ao);
         }
@@ -1047,5 +1050,5 @@ failed:
     LOGD("exit done");
     log_close();
 
-    return 0;
+    return status;
 }

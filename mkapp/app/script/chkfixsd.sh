@@ -32,5 +32,4 @@ if [ $RELEASED -eq 0 ]; then
 fi
 sleep 1
 
-/mnt/app/script/record.sh &
-/mnt/app/app/record/sdstat &
+sd_resume

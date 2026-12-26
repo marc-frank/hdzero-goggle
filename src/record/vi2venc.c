@@ -27,6 +27,7 @@
 
 #include "vi2venc.h"
 #include "repair_pump.h"
+#include "repair_sys.h"
 #include "spspps_patch.h"
 
 #define max(a, b)  ((a)>(b) ? (a) : (b))
@@ -138,6 +139,9 @@ static void* vi2venc_frameProc(void *arg)
 
     return NULL;
 }
+
+// Stopping an encoder and the repair pump takes some 0.3 s at most, unless something hangs.
+#define VENC_stopSECONDS 5
 
 // encoders that run on an input channel of their own, without the breakup repair (main thread only)
 static int vi2venc_nbDirect = 0;
@@ -942,6 +946,9 @@ ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all)
 
     if( vv->repairSink != REPAIR_PUMP_NO_SINK )
     {
+        // The library waits without a time limit for an encoder that hangs. (Only with the repair:
+        // without it everything stays as it was.)
+        repair_watchdog(VENC_stopSECONDS);
         // after the thread above: it only ends once another encoded frame has arrived
         repair_pump_unfeed(vv->repairSink);
     }
@@ -983,8 +990,12 @@ ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all)
     }
 
     // once destroyed, the encoder has no claim on any frame any more
-    repair_pump_detach(vv->repairSink, destroyed);
-    vv->repairSink = REPAIR_PUMP_NO_SINK;
+    if( vv->repairSink != REPAIR_PUMP_NO_SINK )
+    {
+        repair_pump_detach(vv->repairSink, destroyed);
+        repair_watchdog(0);
+        vv->repairSink = REPAIR_PUMP_NO_SINK;
+    }
 
     if( all && (vv->viDev>=0) && !repair_pump_needs_restart() )
     {

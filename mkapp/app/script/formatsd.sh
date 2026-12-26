@@ -43,6 +43,5 @@ if [ -e /tmp/resource ]; then
     rm -rf /tmp/resource
 fi
 
-/mnt/app/script/record.sh &
-/mnt/app/app/record/sdstat &
+sd_resume
 

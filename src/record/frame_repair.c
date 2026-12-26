@@ -159,6 +159,17 @@ static int finish_waiting(frame_repair *r) {
     return osd_us;
 }
 
+/* The repair has failed for good, here or elsewhere (repair_sys.h). From now on no frame is touched any
+   more: the menu program is about to have the FPGA put the OSD into the picture, where the repair
+   would take it for damage, and where it must not be a second time. */
+static void stop_touching(frame_repair *r) {
+    LOGE("breakup repair: given up: frames pass through untouched");
+    finish_waiting(r);
+    stop_repair(r);
+    stop_osd(r);
+    r->writable = false;
+}
+
 /* ---- the picture ------------------------------------------------------------------------- */
 
 /* A picture this code can read and write? Two planes, the colour as pairs, and rows that
@@ -229,8 +240,8 @@ static void start_picture(frame_repair *r, const VIDEO_FRAME_S *f) {
     if (r->options.osd) {
         r->osd = osd_reader_start((int)f->mWidth, (int)f->mHeight, f->mPixelFormat == MM_PIXEL_FORMAT_YVU_SEMIPLANAR_420);
         if (r->osd == NULL) {
-            LOGE("breakup repair: frames go out without the OSD");
-            repair_give_up(); /* the next recording has it, without the repair */
+            LOGE("breakup repair: frames cannot get the OSD back");
+            repair_give_up(); /* better an OSD without the repair than the other way round */
         }
     }
     start_repair(r);
@@ -333,6 +344,8 @@ bool frame_repair_push(frame_repair *r, const VIDEO_FRAME_INFO_S *frame, VIDEO_F
 
     if (f->mWidth != r->width || f->mHeight != r->height || f->mPixelFormat != r->format)
         start_picture(r, f);
+    if (r->writable && repair_given_up())
+        stop_touching(r);
     if (!repair_budget_clock(&r->budget, f->mpts))
         r->restart = true;
     r->frames++;
