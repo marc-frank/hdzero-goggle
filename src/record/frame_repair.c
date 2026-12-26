@@ -178,6 +178,7 @@ static void start_repair(frame_repair *r) {
              r->width, r->height);
         return;
     }
+    repair_budget_init(&r->budget, bk_most_work(r->state));
     /* the top and the bottom half of each frame at the same time, one on each core */
     if (bk_set_threads(r->state, 2) != 0)
         LOGW("breakup repair: on one core only");
@@ -204,7 +205,7 @@ static void start_picture(frame_repair *r, const VIDEO_FRAME_S *f) {
     r->height = f->mHeight;
     r->format = f->mPixelFormat;
     r->restart = true;
-    repair_budget_init(&r->budget, (int)(f->mWidth / BK_BLOCK * (f->mHeight / BK_BLOCK)));
+    repair_budget_init(&r->budget, 0); /* measures the frame rate, whether there will be a repair or not */
 
     LOGD("breakup repair: frame %ux%u format %d stride %u,%u at %p,%p (phys %x,%x) pts %llu",
          f->mWidth, f->mHeight, (int)f->mPixelFormat, f->mStride[0], f->mStride[1],
@@ -265,12 +266,12 @@ static bool repair(frame_repair *r, const VIDEO_FRAME_S *f) {
     cost.repair_us = (int)(repair_now_us() - start) - osd_us;
     cost.other_us = osd_us;
     r->restart = false;
-    r->blocks += (unsigned)flagged;
+    r->blocks += flagged > 0 ? (unsigned)flagged : 0; /* (never negative: the arguments were checked in can_repair) */
     timing_add(&r->repair_time, cost.repair_us);
     if (r->state == NULL)
         return true; /* the flush of the frame before was refused: this was the last one */
 
-    cost.compared = bk_last_work(r->state);
+    cost.work = bk_last_work(r->state);
     cost.limited = bk_last_limited(r->state) != 0;
     r->limited += cost.limited ? 1 : 0;
     pause_s = repair_budget_spent(&r->budget, &cost, repair_now_us());
@@ -360,7 +361,7 @@ void frame_repair_skipped(frame_repair *r) {
 
 void frame_repair_log(frame_repair *r) {
     LOGD("breakup repair: %u frames (one every %d us), %u passed through; %u blocks repaired; "
-         "%d us per frame, worst %d us; %u frames cut short, limit %d blocks",
+         "%d us per frame, worst %d us; %u frames cut short, work limit %d",
          r->frames, repair_budget_period_us(&r->budget), r->passed, r->blocks, timing_mean(&r->repair_time),
          r->repair_time.worst_us, r->limited, repair_budget_work_limit(&r->budget));
     if (r->osd != NULL) {
