@@ -228,6 +228,7 @@ void vi2venc_deinitSys(Vi2Venc_t* vv);
 
 ERRORTYPE vi2venc_prepare(Vi2Venc_t* vv, ViParams_t* viParams, VencParams_t* veParams, VencParams_t* jpgParams);
 ERRORTYPE vi2venc_start(Vi2Venc_t* vv, vi2venc_threadProc proc);
+void vi2venc_stopFrames(Vi2Venc_t* vv);
 ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all);
 ERRORTYPE vi2venc_getSpsPpsInfo(Vi2Venc_t* vv, VencSpspps_t* spsppsInfo, bool patch);
 ERRORTYPE vi2venc_requestIFrame(Vi2Venc_t* vv);

@@ -18,10 +18,13 @@
 #define HOLD_MIN_FRAMES 8
 #define HOLD_MAX_FRAMES 60
 
-/* The work limit, in units (one is about 0.5 us on the goggles). The size of the picture does not matter
-   here: a larger one has more time per frame, but its clean frames need all of that. */
-#define WORK_START  17500 /* to begin with: enough for all but the worst breakup */
-#define WORK_LEAST  1000  /* half a millisecond: less would not be worth the comparing */
+/* The work limit, in units (one is about 0.5 us on the goggles). What it starts with does not depend on
+   the size of the picture: a larger one has more time per frame, but its clean frames need all of that.
+   It never goes below what a clean frame takes for the looks at its busy places (up to 1/70 of the
+   most work, on real and made-up video): with less, that alone would use it up, and nothing would be
+   repaired but the top of the picture. */
+#define WORK_START  17500 /* enough for all but the worst breakup */
+#define LEAST_PART  64    /* the least is this part of the most: 2.4 ms at 1920x1080, 1.1 ms at 1280x720 */
 #define ALLOW_BELOW 87    /* percent of its budget: a frame that took less, and was cut short, may do more */
 #define CALM_FRAMES 20    /* so many frames that did not take too long for their work: allow more again, up to WORK_START */
 
@@ -46,6 +49,10 @@ static int min_int(int a, int b) {
 /* The limit may not be 0: to the library that would be no limit at all. */
 static int start_limit(const repair_budget *b) {
     return max_int(min_int(WORK_START, b->most_work), 1);
+}
+
+static int least_work(const repair_budget *b) {
+    return max_int(b->most_work / LEAST_PART, 1);
 }
 
 void repair_budget_init(repair_budget *b, int most_work) {
@@ -117,7 +124,7 @@ static void allow_more_work(repair_budget *b, int most) {
 static void cut_work(repair_budget *b, const repair_cost *cost, int budget_us) {
     int fits = (int)((int64_t)cost->work * budget_us / cost->repair_us);
 
-    b->work_limit = max_int(fits - fits / 8, WORK_LEAST);
+    b->work_limit = max_int(fits - fits / 8, least_work(b));
 }
 
 /*
@@ -126,7 +133,7 @@ static void cut_work(repair_budget *b, const repair_cost *cost, int budget_us) {
  * that are left out are shown as received).
  *
  * The limit goes up again at once when a frame needed more and had time to spare. Otherwise it
- * creeps back while frames stay within their budget, or are over it with next to no work: at 1080p
+ * creeps back while frames stay within their budget, or are over it with the least work: at 1080p
  * even a clean frame has little to spare, or none, and one burst of breakup must not leave the
  * repair cut down for the rest of the flight.
  *
@@ -142,7 +149,7 @@ int repair_budget_spent(repair_budget *b, const repair_cost *cost, int64_t now_u
     if (b->period_us == 0 || b->gaps > 0)
         return 0; /* the frame rate is not known yet, or in doubt: nothing to judge against */
 
-    if (cost->repair_us > budget && cost->work > WORK_LEAST) {
+    if (cost->repair_us > budget && cost->work > least_work(b)) {
         cut_work(b, cost, budget);
         b->calm = 0;
     } else if (cost->limited && cost->repair_us < budget / 100 * ALLOW_BELOW)
@@ -158,8 +165,8 @@ int repair_budget_spent(repair_budget *b, const repair_cost *cost, int64_t now_u
 
     if (b->strikes < STRIKES_MAX)
         return 0;
-    if (cost->work > WORK_LEAST) { /* one last try, with next to no work */
-        b->work_limit = WORK_LEAST;
+    if (cost->work > least_work(b)) { /* one last try, with the least work */
+        b->work_limit = least_work(b);
         b->strikes = STRIKES_AFTER_CUT;
         return 0;
     }

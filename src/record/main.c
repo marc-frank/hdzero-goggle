@@ -254,8 +254,8 @@ void record_stop(RecordContext_t *recCtx) {
         ai2aenc_stop(recCtx->aa, !aoplay);
     }
 
-    vi2venc_stop(recCtx->vv, !record_isGoing(recCtx->vvLive));
-
+    // Finish the file before the encoder is stopped: that may hang, and end the program (repair_watchdog).
+    vi2venc_stopFrames(recCtx->vv);
     pthread_mutex_lock(&recCtx->mutex);
     if (recCtx->ff != NULL) {
         ffpack_close(recCtx->ff);
@@ -263,6 +263,8 @@ void record_stop(RecordContext_t *recCtx) {
     }
     recCtx->stateGoing = REC_statStop;
     pthread_mutex_unlock(&recCtx->mutex);
+
+    vi2venc_stop(recCtx->vv, !record_isGoing(recCtx->vvLive));
 
     record_saveStatus(recCtx, record_stopStatus(recCtx));
     remove(NOW_RECORDING_FILE);

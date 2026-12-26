@@ -932,17 +932,23 @@ ERRORTYPE vi2venc_start(Vi2Venc_t* vv, vi2venc_threadProc proc)
     return ret;
 }
 
+// The first half of vi2venc_stop: once this returns, no more encoded frames are handed out.
+void vi2venc_stopFrames(Vi2Venc_t* vv)
+{
+    vv->bExit = true;
+    if( vv->threadId > 0 ) {
+        pthread_join(vv->threadId, NULL);
+        vv->threadId = 0;
+    }
+}
+
 ERRORTYPE vi2venc_stop(Vi2Venc_t* vv, bool all)
 {
     bool destroyed = true;
 
     LOGD("stop");
 
-    vv->bExit = true;
-    if( vv->threadId > 0 ) {
-        pthread_join(vv->threadId, NULL);
-        vv->threadId = 0;
-    }
+    vi2venc_stopFrames(vv);
 
     if( vv->repairSink != REPAIR_PUMP_NO_SINK )
     {
