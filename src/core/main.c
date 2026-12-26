@@ -92,13 +92,13 @@ void start_running(void) {
         if ((g_setting.autoscan.status == SETTING_AUTOSCAN_STATUS_ON) && (g_init_done == 0)) {
             pthread_t pid;
             g_autoscan_exit = false;
-            dvr_update_repair_conf(false); // record.conf may still say "on" from the last flight
+            dvr_repair_off(); // record.conf may still say "on" from the last flight
             pthread_create(&pid, NULL, thread_autoscan, NULL);
         } else if (g_setting.autoscan.status == SETTING_AUTOSCAN_STATUS_LAST) {
             app_state_push(APP_STATE_VIDEO);
             app_switch_to_hdzero(true);
         } else { // auto scan disabled, go to go directly to last saved channel
-            dvr_update_repair_conf(false);
+            dvr_repair_off();
             app_state_push(APP_STATE_MAINMENU);
         }
     } else {

@@ -75,18 +75,6 @@ void dvr_select_audio_source(uint8_t source) {
     system_exec(buf);
 }
 
-// Link breakup repair in the record program: record.conf, [vi] repair_breakup, and
-// [vi] repair_osd: the record program lays the OSD over the repaired picture itself.
-// Call with dvr_mutex held.
-static void dvr_put_repair_conf(bool on) {
-    int osd = on && g_setting.record.osd ? 1 : 0;
-
-    if (ini_getl("vi", "repair_breakup", -1, REC_CONF) != (on ? 1 : 0))
-        ini_putl("vi", "repair_breakup", on ? 1 : 0, REC_CONF);
-    if (ini_getl("vi", "repair_osd", -1, REC_CONF) != osd)
-        ini_putl("vi", "repair_osd", osd, REC_CONF);
-}
-
 // The repair works on the 8x8 blocks of the picture the link sent, so it is only possible
 // where that picture reaches the recorder unscaled. The 540p and 960x720 modes arrive
 // scaled to 1280x720, and so does every mode on the BoxPro except 720p.
@@ -105,21 +93,25 @@ static bool dvr_can_repair_breakup(video_resolution_t fmt) {
     }
 }
 
-// Switch the repair on if the user asked for it and the picture allows it. Call right after
-// dvr_update_vi_conf() and before REC_STOP_LIVE, with link_video = true only while the
-// HDZero receiver is the video source. (dvr_update_vi_conf() alone leaves the repair off.)
+static void dvr_put_vi_flag(const char *key, bool on) {
+    if (ini_getl("vi", key, -1, REC_CONF) != (on ? 1 : 0)) // spares the flash
+        ini_putl("vi", key, on ? 1 : 0, REC_CONF);
+}
+
+// Switch the link breakup repair of the record program on or off: record.conf, [vi]
+// repair_breakup and repair_osd. Call with dvr_mutex held: the menu and the camera-mode
+// detection (HDZERO_detect) both come here, on threads of their own.
 //
 // While the repair is on, the picture the recorder gets from the FPGA has no OSD, whatever
 // "Record OSD" says: an OSD digit that changes would look like breakup. The FPGA then lays the
 // OSD over the screens only. With "Record OSD" on, the record program puts it back into the
-// recording and the stream after the repair (record.conf [vi] repair_osd), from the OSD this
-// program draws into /dev/fb0. "Record OSD" is read here, so a change to it takes effect at
-// the next call (the next switch of source or camera mode). When the repair goes off, "Record
-// OSD" applies to the FPGA again; the menu and HDMI in set the register their own way
-// (Display_UI_init, Source_HDMI_in), and keep what they set.
-void dvr_update_repair_conf(bool link_video) {
+// recording and the stream after the repair (repair_osd), from the OSD this program draws into
+// /dev/fb0. "Record OSD" is read here, so a change to it takes effect at the next switch of
+// source or camera mode. When the repair goes off, "Record OSD" applies to the FPGA again; the
+// menu and HDMI in set the register their own way (Display_UI_init, Source_HDMI_in), and keep
+// what they set.
+static void dvr_put_repair(bool on) {
     static bool osd_held_back = false;
-    bool on = g_setting.record.repair_breakup && link_video && dvr_can_repair_breakup(CAM_MODE);
 
     if (on) {
         Display_Osd(false);
@@ -129,19 +121,23 @@ void dvr_update_repair_conf(bool link_video) {
             Display_Osd(g_setting.record.osd);
         osd_held_back = false;
     }
+    dvr_put_vi_flag("repair_breakup", on);
+    dvr_put_vi_flag("repair_osd", on && g_setting.record.osd);
+}
 
+// The picture is not the HDZero receiver's (any more). dvr_update_vi_conf() says so too; this
+// is for where that is not called, or was called while HDZERO_detect() could still come after it.
+void dvr_repair_off(void) {
     pthread_mutex_lock(&dvr_mutex);
-    dvr_put_repair_conf(on);
+    dvr_put_repair(false);
     pthread_mutex_unlock(&dvr_mutex);
     sync();
-
-    LOGI("update_record_repair_conf: %d", on);
 }
 
 // video input config
-void dvr_update_vi_conf(video_resolution_t fmt) {
+static void dvr_put_vi_conf(video_resolution_t fmt, bool repair) {
     pthread_mutex_lock(&dvr_mutex);
-    dvr_put_repair_conf(false); // the menu, analog and HDMI pictures have no link blocks
+    dvr_put_repair(repair);
     switch (fmt) {
     case VR_720P50:
         ini_putl("vi", "width", 1280, REC_CONF);
@@ -225,7 +221,18 @@ void dvr_update_vi_conf(video_resolution_t fmt) {
     pthread_mutex_unlock(&dvr_mutex);
     sync();
 
-    LOGI("update_record_vi_conf: fmt=%d", fmt);
+    LOGI("update_record_vi_conf: fmt=%d, repair=%d", fmt, repair);
+}
+
+// For the menu, analog and HDMI pictures: they have no link blocks to repair.
+void dvr_update_vi_conf(video_resolution_t fmt) {
+    dvr_put_vi_conf(fmt, false);
+}
+
+// For the HDZero receiver's picture: with the breakup repair if the user asked for it and the
+// picture allows it.
+void dvr_update_link_vi_conf(video_resolution_t fmt) {
+    dvr_put_vi_conf(fmt, g_setting.record.repair_breakup && dvr_can_repair_breakup(fmt));
 }
 
 void dvr_toggle() {
