@@ -36,10 +36,10 @@
 #define OSD_NEON 1
 #endif
 
-#define OSD_PIECE    16   /* pixels across a piece */
-#define OSD_MAX_SIZE 4096 /* the largest width or height taken */
-#define OSD_KEY      0x7f /* each of B, G, R of an empty frame buffer pixel */
-#define OSD_AHEAD    6    /* pieces: how far ahead osd_mix_apply asks for the frame's memory */
+#define OSD_PIECE    16                /* pixels across a piece */
+#define OSD_MAX_SIZE 4096              /* the largest width or height taken */
+#define OSD_KEY      0x7f              /* each of B, G, R of an empty frame buffer pixel */
+#define OSD_AHEAD    6                 /* pieces: how far ahead osd_mix_apply asks for the frame's memory */
 #define OSD_BIAS     (128 * 256 + 128) /* added before the colour shift: 128 after it, and the rounding */
 
 struct osd_luma {
@@ -180,10 +180,8 @@ static long convert_pair(osd_mix *m, const uint8_t *p0, const uint8_t *p1, int r
         uint16x8_t w, su, sv, multiplier;
         uint64_t rows_hit;
         struct osd_colour *cp;
-        if (x + 4 * OSD_PIECE < m->width) {
-            __builtin_prefetch(p0 + 4 * (x + 4 * OSD_PIECE));
-            __builtin_prefetch(p1 + 4 * (x + 4 * OSD_PIECE));
-        }
+        /* The goggles' frame buffer is not cached: asking for it ahead would do nothing. What
+           counts is few, long reads; each of these is two of 32 bytes, and nothing is read twice. */
         a = vld4q_u8(p0 + 4 * x);
         b = vld4q_u8(p1 + 4 * x);
         on0 = osd_present(a);

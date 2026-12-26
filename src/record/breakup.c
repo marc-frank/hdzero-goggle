@@ -107,7 +107,7 @@ static const char *bk_stat_name[12] = {"frames", "over floor", "over threshold",
 #define BK_MAX_WALK     8  /* half-size pixels the motion search may walk from its best guess */
 #define BK_MAX_COARSE   63 /* half-size pixels, either way */
 #define BK_GOOD_ENOUGH  64 /* a match this close (summed over 64 pixels) is not searched further */
-#define BK_SAMPLES_WIDE 8   /* macroblocks sampled to estimate the scene's motion: 8 x 5 */
+#define BK_SAMPLES_WIDE 8  /* macroblocks sampled to estimate the scene's motion: 8 x 5 */
 #define BK_SAMPLES_HIGH 5
 
 enum { BK_NOT_MEASURED = 0,
@@ -128,7 +128,7 @@ typedef struct bk_part {
     int work, work_left, limited;
     int32_t *flagged, *let_go; /* its own stretch of the frame's lists */
     int flagged_count, let_go_count;
-    int timed;                 /* counts towards the per-stage timing (BK_PROFILE) */
+    int timed; /* counts towards the per-stage timing (BK_PROFILE) */
 } bk_part;
 
 struct bk_state {
@@ -139,7 +139,7 @@ struct bk_state {
     int hw, hh;        /* luma at half size */
     int mb_rows, mb_cols;
     int max_hold, work_limit;
-    int work, limited; /* of the latest frame */
+    int work, limited;      /* of the latest frame */
     int global_x, global_y; /* the scene's motion in this frame, half-size pixels */
     uint32_t frame;         /* counts frames; motion and residuals carry the frame they were found in */
 
@@ -148,19 +148,19 @@ struct bk_state {
     const uint8_t *past_luma, *past_chroma;
     int ls, cs, pls, pcs;
 
-    void *memory;        /* everything below lives in this one allocation */
-    uint8_t *raw_luma;   /* what the blocks flagged last frame really contained (only those blocks are valid) */
-    uint8_t *raw_chroma; /* the same for the colour pairs; both have a row of `width` bytes */
+    void *memory;                     /* everything below lives in this one allocation */
+    uint8_t *raw_luma;                /* what the blocks flagged last frame really contained (only those blocks are valid) */
+    uint8_t *raw_chroma;              /* the same for the colour pairs; both have a row of `width` bytes */
     uint8_t *keep_luma, *keep_chroma; /* the same for the blocks flagged in this frame, for the next one */
-    uint8_t *half, *half_past;   /* luma at half size, of this frame and of the previous one */
-    int8_t *coarse_x, *coarse_y; /* per macroblock, half-size pixels: where its content was in the previous frame */
-    uint32_t *coarse_frame;      /* the frame that was found in */
-    int8_t *motion_x, *motion_y; /* the same in luma pixels, settled to the pixel when first needed */
+    uint8_t *half, *half_past;        /* luma at half size, of this frame and of the previous one */
+    int8_t *coarse_x, *coarse_y;      /* per macroblock, half-size pixels: where its content was in the previous frame */
+    uint32_t *coarse_frame;           /* the frame that was found in */
+    int8_t *motion_x, *motion_y;      /* the same in luma pixels, settled to the pixel when first needed */
     uint32_t *motion_frame;
-    uint16_t *residual;          /* per macroblock: difference left after following its motion, summed over 64 pixels */
+    uint16_t *residual; /* per macroblock: difference left after following its motion, summed over 64 pixels */
 
-    uint16_t *border_step;  /* per block, in 1 / BK_STEP_UNIT grey levels */
-    uint16_t *colour_step;  /* scratch: per colour block, the two colour planes one after the other */
+    uint16_t *border_step;   /* per block, in 1 / BK_STEP_UNIT grey levels */
+    uint16_t *colour_step;   /* scratch: per colour block, the two colour planes one after the other */
     uint16_t *left_right[3]; /* per plane (luma, V, U): the step at each block's left border; rows of (blocks + 1) */
     uint16_t *top_bottom[3]; /* per plane: the step at each block's top border; (rows + 1) rows */
     int32_t *unexplained;    /* per block, in 1 / BK_UNEXPLAINED_UNIT grey levels; valid where measured */
@@ -171,7 +171,7 @@ struct bk_state {
     int32_t *flagged, *flagged_before, *frontier, *let_go; /* lists of block numbers */
     int flagged_count, flagged_before_count, let_go_count;
 
-    int seam;       /* the first band of the bottom part; 0 = the frame is too small to split */
+    int seam;        /* the first band of the bottom part; 0 = the frame is too small to split */
     bk_part part[2]; /* top, bottom */
     bk_part whole;   /* the seam, the runs and the scene's motion: after the parts, on one thread */
     int threads;
@@ -302,7 +302,7 @@ static void colour_sides(const uint8_t *band, int stride, int pairs, uint16_t *l
             if (s > last)
                 s = last;
             for (y = 0; y < hb; y++) {
-                uint16x8x4_t w = vld4q_u16((const uint16_t *)(band + y * stride) + s);
+                uint16x8x4_t w = vld4q_u16((const uint16_t *)(const void *)(band + y * stride) + s);
                 uint8x16_t v0 = vreinterpretq_u8_u16(w.val[0]), v1 = vreinterpretq_u8_u16(w.val[1]);
                 uint8x16_t v2 = vreinterpretq_u8_u16(w.val[2]), v3 = vreinterpretq_u8_u16(w.val[3]);
                 uint8x16_t ex = vqsubq_u8(vabdq_u8(v2, v1), vmaxq_u8(vabdq_u8(v1, v0), vabdq_u8(v3, v2)));
@@ -475,12 +475,9 @@ static void read_band(bk_state *s, const bk_part *p, int r, int tops) {
     const uint8_t *past_luma = r ? s->past_luma + (size_t)((r - 1) * BK_BLOCK) * s->pls : NULL;
     const uint8_t *past_chroma = r ? s->past_chroma + (size_t)((r - 1) * BK_BLOCK / 2) * s->pcs : NULL;
     const uint8_t *past_half = last ? NULL : s->half_past + (size_t)((r + 1) * BK_BLOCK / 2) * s->hw;
-    BK_PART_TIMED(p, 8, "r.sides", luma_sides(band, s->ls, s->width, s->left_right[0] + r * lr_luma, last ? NULL : band + BK_BLOCK * s->ls,
-                                      past_luma, s->pls));
-    BK_PART_TIMED(p, 9, "r.halve", halve_rows(band, s->ls, s->width, BK_BLOCK / 2, s->half + (size_t)(r * BK_BLOCK / 2) * s->hw,
-                                      past_half)); /* still in the cache */
-    BK_PART_TIMED(p, 10, "r.csides", colour_sides(cband, s->cs, s->pairs, s->left_right[1] + r * lr_colour, s->left_right[2] + r * lr_colour,
-                                          last ? NULL : cband + (BK_BLOCK / 2) * s->cs, past_chroma, s->pcs));
+    BK_PART_TIMED(p, 8, "r.sides", luma_sides(band, s->ls, s->width, s->left_right[0] + r * lr_luma, last ? NULL : band + BK_BLOCK * s->ls, past_luma, s->pls));
+    BK_PART_TIMED(p, 9, "r.halve", halve_rows(band, s->ls, s->width, BK_BLOCK / 2, s->half + (size_t)(r * BK_BLOCK / 2) * s->hw, past_half)); /* still in the cache */
+    BK_PART_TIMED(p, 10, "r.csides", colour_sides(cband, s->cs, s->pairs, s->left_right[1] + r * lr_colour, s->left_right[2] + r * lr_colour, last ? NULL : cband + (BK_BLOCK / 2) * s->cs, past_chroma, s->pcs));
     if (tops) /* the two rows above this band were read a moment ago */
         band_tops(s, p, r);
 }
@@ -1121,7 +1118,7 @@ static void find_runs(bk_state *s) {
     bk_part *p = &s->whole;
     int k, pass, from = 0, until, found, i;
     if (p->flagged_count)
-        memset(s->seen, 0, (size_t)(s->rows * s->cols));
+        memset(s->seen, 0, (size_t)s->rows * s->cols);
     for (pass = 0; pass < BK_RUN_PASSES && from < p->flagged_count; pass++) {
         until = p->flagged_count;
         found = 0;
@@ -1303,11 +1300,23 @@ static void join_parts(bk_state *s) {
 
 /* ---- public -------------------------------------------------------------------------------- */
 
+typedef struct {
+    uint8_t *base; /* NULL: only counting */
+    size_t used;
+} arena;
+
+/* The next `bytes` of it, from a 16-byte boundary. */
+static void *carve(arena *a, size_t bytes) {
+    size_t at = (a->used + 15) & ~(size_t)15;
+    a->used = at + bytes;
+    return a->base ? a->base + at : NULL;
+}
+
 bk_state *bk_create(int width, int height) {
     bk_state *s;
-    size_t total = 0, luma, blocks, mbs, lr, tb;
+    size_t luma, blocks, mbs, lr, tb;
     int pass, i;
-    uint8_t *base = NULL;
+    arena a = {NULL, 0};
 
     if (width < 2 * BK_MB || height < 2 * BK_MB || width > BK_MAX_SIZE || height > BK_MAX_SIZE ||
         width % BK_MB || height % BK_BLOCK)
@@ -1338,50 +1347,47 @@ bk_state *bk_create(int width, int height) {
     lr = (size_t)s->rows * (s->cols + 1);
     tb = (size_t)(s->rows + 1) * s->cols;
 
-/* one allocation, carved up: each piece starts on a 16-byte boundary. Measured once with
- * base = NULL to get the size, then handed out. */
-#define BK_TAKE(field, type, count)                                         do {                                                                        total = (total + 15) & ~(size_t)15;                                     if (base)                                                                   s->field = (type *)(base + total);                                  total += (size_t)(count) * sizeof(type);                            } while (0)
+    /* one allocation, carved up: the first pass finds its size, the second hands it out */
     for (pass = 0; pass < 2; pass++) {
-        total = 0;
-        BK_TAKE(raw_luma, uint8_t, luma);
-        BK_TAKE(raw_chroma, uint8_t, luma / 2);
-        BK_TAKE(keep_luma, uint8_t, luma);
-        BK_TAKE(keep_chroma, uint8_t, luma / 2);
-        BK_TAKE(half, uint8_t, luma / 4);
-        BK_TAKE(half_past, uint8_t, luma / 4);
-        BK_TAKE(coarse_x, int8_t, mbs);
-        BK_TAKE(coarse_y, int8_t, mbs);
-        BK_TAKE(coarse_frame, uint32_t, mbs);
-        BK_TAKE(motion_x, int8_t, mbs);
-        BK_TAKE(motion_y, int8_t, mbs);
-        BK_TAKE(motion_frame, uint32_t, mbs);
-        BK_TAKE(residual, uint16_t, mbs);
-        BK_TAKE(border_step, uint16_t, blocks);
-        BK_TAKE(colour_step, uint16_t, blocks); /* two grids of half the columns */
+        a.used = 0;
+        s->raw_luma = carve(&a, luma);
+        s->raw_chroma = carve(&a, luma / 2);
+        s->keep_luma = carve(&a, luma);
+        s->keep_chroma = carve(&a, luma / 2);
+        s->half = carve(&a, luma / 4);
+        s->half_past = carve(&a, luma / 4);
+        s->coarse_x = carve(&a, mbs);
+        s->coarse_y = carve(&a, mbs);
+        s->coarse_frame = carve(&a, mbs * sizeof(uint32_t));
+        s->motion_x = carve(&a, mbs);
+        s->motion_y = carve(&a, mbs);
+        s->motion_frame = carve(&a, mbs * sizeof(uint32_t));
+        s->residual = carve(&a, mbs * sizeof(uint16_t));
+        s->border_step = carve(&a, blocks * sizeof(uint16_t));
+        s->colour_step = carve(&a, blocks * sizeof(uint16_t)); /* two grids of half the columns */
         for (i = 0; i < 3; i++) {
-            BK_TAKE(left_right[i], uint16_t, lr);
-            BK_TAKE(top_bottom[i], uint16_t, tb); /* the first and last rows (the picture's edges) stay 0 */
+            s->left_right[i] = carve(&a, lr * sizeof(uint16_t));
+            s->top_bottom[i] = carve(&a, tb * sizeof(uint16_t)); /* the first and last rows (the picture's edges) stay 0 */
         }
-        BK_TAKE(unexplained, int32_t, blocks);
-        BK_TAKE(measured, uint8_t, blocks);
-        BK_TAKE(age, uint8_t, blocks);
-        BK_TAKE(broken, uint8_t, blocks);
-        BK_TAKE(seen, uint8_t, blocks);
-        BK_TAKE(distrust, uint8_t, blocks);
-        BK_TAKE(flagged, int32_t, blocks);
-        BK_TAKE(flagged_before, int32_t, blocks);
-        BK_TAKE(frontier, int32_t, blocks);
-        BK_TAKE(let_go, int32_t, blocks);
+        s->unexplained = carve(&a, blocks * sizeof(int32_t));
+        s->measured = carve(&a, blocks);
+        s->age = carve(&a, blocks);
+        s->broken = carve(&a, blocks);
+        s->seen = carve(&a, blocks);
+        s->distrust = carve(&a, blocks);
+        s->flagged = carve(&a, blocks * sizeof(int32_t));
+        s->flagged_before = carve(&a, blocks * sizeof(int32_t));
+        s->frontier = carve(&a, blocks * sizeof(int32_t));
+        s->let_go = carve(&a, blocks * sizeof(int32_t));
         if (pass == 0) {
-            base = (uint8_t *)calloc(1, total);
-            if (!base) {
+            a.base = calloc(1, a.used);
+            if (!a.base) {
                 free(s);
                 return NULL;
             }
-            s->memory = base;
+            s->memory = a.base;
         }
     }
-#undef BK_TAKE
     return s;
 }
 
@@ -1424,31 +1430,61 @@ void bk_reset(bk_state *s) {
 
 void bk_set_max_hold(bk_state *s, int frames) { s->max_hold = clampi(frames, 1, 250); }
 
-int bk_set_threads(bk_state *s, int threads) {
-    s->threads = threads > 1 ? 2 : 1;
 #ifdef BK_THREADS
-    if (s->threads > 1 && !s->started && s->seam) {
-        int made = 0; /* undo what was set up if a later step fails: a later call may try again */
-        if (!pthread_mutex_init(&s->lock, NULL) && ++made && !pthread_cond_init(&s->wake, NULL) && ++made &&
-            !pthread_cond_init(&s->done, NULL) && ++made && !pthread_create(&s->worker, NULL, worker_main, s))
-            s->started = 1;
-        else {
-            if (made > 2)
-                pthread_cond_destroy(&s->done);
-            if (made > 1)
-                pthread_cond_destroy(&s->wake);
-            if (made > 0)
-                pthread_mutex_destroy(&s->lock);
-            s->threads = 1;
-            return 1;
-        }
-    }
-    return s->threads == 2 && !s->started;
-#else
-    if (s->threads > 1)
-        s->threads = 1;
-    return threads > 1; /* built without threads */
+/* The library needs little stack: no recursion, no large arrays, no printing. The size is given all
+ * the same, as the C library's default differs (musl: 80 KB, less in older versions). */
+#ifndef BK_THREAD_STACK
+#define BK_THREAD_STACK (128 * 1024)
 #endif
+
+static int create_worker(bk_state *s) {
+    pthread_attr_t attr;
+    int err = pthread_attr_init(&attr);
+    if (err)
+        return err;
+    err = pthread_attr_setstacksize(&attr, BK_THREAD_STACK);
+    if (!err)
+        err = pthread_create(&s->worker, &attr, worker_main, s);
+    pthread_attr_destroy(&attr);
+    return err;
+}
+
+/* The second thread and what it is woken with. Returns 0, or an error number with nothing left
+ * behind, so that a later call may try again. */
+static int start_worker(bk_state *s) {
+    int err = pthread_mutex_init(&s->lock, NULL);
+    if (err)
+        return err;
+    err = pthread_cond_init(&s->wake, NULL);
+    if (!err) {
+        err = pthread_cond_init(&s->done, NULL);
+        if (!err) {
+            err = create_worker(s);
+            if (!err) {
+                s->started = 1;
+                return 0;
+            }
+            pthread_cond_destroy(&s->done);
+        }
+        pthread_cond_destroy(&s->wake);
+    }
+    pthread_mutex_destroy(&s->lock);
+    return err;
+}
+#endif
+
+int bk_set_threads(bk_state *s, int threads) {
+    s->threads = 1;
+    if (threads <= 1)
+        return 0;
+#ifdef BK_THREADS
+    /* (no seam: the picture is too small for two halves) */
+    if (s->seam && (s->started || !start_worker(s))) {
+        s->threads = 2;
+        return 0;
+    }
+#endif
+    return 1;
 }
 void bk_set_work_limit(bk_state *s, int blocks) { s->work_limit = blocks > 0 ? blocks : 0; }
 int bk_rows(const bk_state *s) { return s->rows; }
@@ -1473,7 +1509,7 @@ int bk_process_nv(bk_state *s, uint8_t *luma, int luma_stride, uint8_t *chroma, 
     if (!past_luma || !past_chroma) { /* nothing to compare with: this frame only becomes the past */
         bk_reset(s);
         if (flags)
-            memset(flags, 0, (size_t)(s->rows * s->cols));
+            memset(flags, 0, (size_t)s->rows * s->cols);
         for (r = 0; r < s->rows; r++)
             halve_rows(luma + (size_t)(r * BK_BLOCK) * luma_stride, luma_stride, s->width, BK_BLOCK / 2,
                        s->half + (size_t)(r * BK_BLOCK / 2) * s->hw, NULL);
@@ -1487,7 +1523,7 @@ int bk_process_nv(bk_state *s, uint8_t *luma, int luma_stride, uint8_t *chroma, 
         prefetch_past(s, 0);
         BK_TIMED(0, "global", estimate_global(s));
 #ifdef BK_THREADS
-        if (s->threads > 1 && s->seam && s->started) {
+        if (s->threads > 1) {
             pthread_mutex_lock(&s->lock);
             s->job = 1;
             s->finished = 0;

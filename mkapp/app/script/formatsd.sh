@@ -42,6 +42,6 @@ if [ -e /tmp/resource ]; then
     rm -rf /tmp/resource
 fi
 
-/mnt/app/app/record/record &
+/mnt/app/script/record.sh &
 /mnt/app/app/record/sdstat &
 
