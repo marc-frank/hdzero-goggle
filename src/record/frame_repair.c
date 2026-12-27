@@ -199,7 +199,7 @@ static void start_repair(frame_repair *r) {
     }
     LOGD("breakup repair: the link's picture is at x %d, %d wide, sent as %dx%d", r->area.x, r->area.width,
          bk_cols(r->state) * 16, r->options.rows_sent);
-    repair_budget_init(&r->budget, bk_most_work(r->state));
+    repair_budget_most_work(&r->budget, bk_most_work(r->state));
     /* the top and the bottom half of each frame at the same time, one on each core */
     if (bk_set_threads(r->state, 2) != 0)
         LOGW("breakup repair: on one core only");
@@ -226,7 +226,7 @@ static void start_picture(frame_repair *r, const VIDEO_FRAME_S *f) {
     r->height = f->mHeight;
     r->format = f->mPixelFormat;
     r->restart = true;
-    repair_budget_init(&r->budget, 0); /* measures the frame rate, whether there will be a repair or not */
+    repair_budget_init(&r->budget); /* measures the frame rate, whether there will be a repair or not */
 
     LOGD("breakup repair: frame %ux%u format %d stride %u,%u at %p,%p (phys %x,%x) pts %llu",
          f->mWidth, f->mHeight, (int)f->mPixelFormat, f->mStride[0], f->mStride[1],
@@ -322,7 +322,8 @@ static bool repair(frame_repair *r, const VIDEO_FRAME_S *f) {
     cost.work = bk_last_work(r->state);
     cost.limited = bk_last_limited(r->state) != 0;
     r->limited += cost.limited ? 1 : 0;
-    pause_s = repair_budget_spent(&r->budget, &cost, repair_now_us());
+    /* (a frame without a past is only read: that says nothing about what others take) */
+    pause_s = past != NULL ? repair_budget_spent(&r->budget, &cost, repair_now_us()) : 0;
     if (pause_s != 0)
         LOGW("breakup repair: too slow (%d us for a frame every %d us, and %d us for the OSD), off for %d s",
              cost.repair_us, repair_budget_period_us(&r->budget), osd_us, pause_s);
@@ -426,9 +427,9 @@ void frame_repair_skipped(frame_repair *r) {
 
 void frame_repair_log(frame_repair *r) {
     LOGD("breakup repair: %u frames (one every %d us), %u passed through, %u more let go to make time; %u places repaired; "
-         "%d us per frame, worst %d us; %u frames cut short, work limit %d",
+         "%d us per frame, worst %d us; %u frames cut short; a clean frame takes %d us, a unit of work %d ns",
          r->frames, repair_budget_period_us(&r->budget), r->passed, r->let_go, r->units, timing_mean(&r->repair_time),
-         r->repair_time.worst_us, r->limited, repair_budget_work_limit(&r->budget));
+         r->repair_time.worst_us, r->limited, r->budget.clean_us, r->budget.unit_ns);
     if (r->osd != NULL) {
         osd_reader_stats stats;
 

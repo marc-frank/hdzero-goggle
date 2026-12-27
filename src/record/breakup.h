@@ -78,7 +78,8 @@ int bk_set_threads(bk_state *state, int threads);
  *
  * Work is counted in units that take about equally long, whatever they are spent on (breakup.c,
  * BK_WORK_JUDGE). A frame never takes more than bk_most_work units, which depends only on its
- * size, and never more than the limit. 0, the default: no limit.
+ * size, and never more than the limit. 0, the default: no limit. A little of the work grows with the damage without being
+ * counted (looking further for motion): it is bounded by the size of the picture only.
  */
 void bk_set_work_limit(bk_state *state, int units);
 int bk_most_work(const bk_state *state);
@@ -95,7 +96,8 @@ int bk_last_limited(const bk_state *state);
 
 /*
  * Judge one frame and repair it in place: every block found to be breakup is overwritten with its
- * content in the previous frame, from where the motion around it says that was.
+ * content in the previous frame, from where the motion around it says that was; but for those that
+ * would look the same, those held for too long, and those there was no time for.
  *
  * past_luma / past_chroma: the frame passed in the previous call, as that call left it, and
  * unchanged since. NULL when there is none (the first frame, or after frames were skipped): then

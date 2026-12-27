@@ -216,7 +216,7 @@ typedef struct bk_part {
     bk_cell *cells[3];         /* of the row of cells it is at */
     uint32_t damage;           /* how broken all its blocks look, added up */
     int close[BK_CLOSE_STEPS]; /* how many blocks are how close a call, by the second quick score */
-    int looks_broken;          /* units, by that score */
+    int looks_broken;          /* units, by that score (marked in `broken` until the repairs are planned) */
     int worth[BK_WORTH_STEPS]; /* how many units are worth how much to repair */
     uint8_t *luma_buffer, *colour_buffer; /* a band at the size sent, below the last two rows of the band before */
 } bk_part;
@@ -1819,8 +1819,8 @@ static void copy_colour(int which, uint8_t *to, int to_stride, const uint8_t *fr
 }
 
 /* The blocks named in `blocks` of a unit that is w x h pixels where it is shown. `split`: where its second
- * luma block begins there. */
-static void copy_content(const bk_older *from, const bk_content *to, int blocks, int w, int h, int split) {
+ * luma block begins there; `left`: how wide its first one is, one more if they share a column of pixels. */
+static void copy_content(const bk_older *from, const bk_content *to, int blocks, int w, int h, int split, int left) {
     int b;
     for (b = 0; b < BK_PER_UNIT; b++) {
         const int x = b == BK_RIGHT ? split : 0;
@@ -1830,7 +1830,7 @@ static void copy_content(const bk_older *from, const bk_content *to, int blocks,
             copy_colour(b - BK_COLOUR, to->colour, to->cs, from->colour, from->cs, w, h / 2);
             copy_colour(b - BK_COLOUR, to->small_colour, to->ss, from->small_colour, from->ss, 8, 2);
         } else {
-            copy_rows(to->luma + x, to->ls, from->luma + x, from->ls, b == BK_LEFT ? mini(split + 1, w) : w - split, h);
+            copy_rows(to->luma + x, to->ls, from->luma + x, from->ls, b == BK_LEFT ? left : w - split, h);
             copy_rows(to->small + 4 * b, to->ss, from->small + 4 * b, from->ss, 4, 4);
         }
         *to->activity[b] = *from->activity[b];
@@ -1839,6 +1839,9 @@ static void copy_content(const bk_older *from, const bk_content *to, int blocks,
 
 /* Where the unit's second luma block begins, from the unit's left edge as shown (bk_unit_area). */
 static int split_at(const bk_state *s, int c) { return shown(c * 16 + 8, s->across) - (shown(c * 16, s->across) & ~1); }
+
+/* Do the unit's luma blocks share a column of pixels, made out of both? */
+static int split_is_shared(const bk_state *s, int c) { return s->across == BK_4_FOR_3 && (2 * c + 1) % 3 != 0; }
 
 /* Where the older content of unit (r, c) is; it is shown at (x, y), w x h pixels. */
 static bk_older content_older(bk_state *s, const bk_part *p, int r, int c, int x, int y, int w, int h) {
@@ -1863,7 +1866,7 @@ static bk_older content_older(bk_state *s, const bk_part *p, int r, int c, int x
 
 /* One unit to be repaired: which blocks, from where, to where; w x h pixels where it is shown. */
 typedef struct {
-    int blocks, w, h, split;
+    int blocks, w, h, split, left;
     bk_older from;
     bk_content to;
 } bk_repair;
@@ -2241,7 +2244,11 @@ static void sift(bk_state *s, bk_part *p, bk_open *o) {
     sure = v_reach(wide, bk_sure[kind]) & o->open;
     left = o->open & ~(clean | sure);
     bad = v_reach(wide, 1) & o->open;
-    p->looks_broken += __builtin_popcount(kind ? bad : (bad | bad >> 1) & 0x55); /* roughly: a unit may be counted for more than one plane */
+    for (; bad; bad &= bad - 1) { /* each unit once, however many of its blocks it is */
+        uint8_t *seen = s->broken + o->row * s->cols + o->col + (kind ? __builtin_ctz(bad) : 4 * g + __builtin_ctz(bad) / 2);
+        p->looks_broken += !*seen;
+        *seen = 1; /* (plan_repairs writes all of it anew) */
+    }
 #ifdef BK_LOG
     o->sifted = (uint8_t)(clean | sure);
     for (i = 0; i < 8; i++)
@@ -2456,10 +2463,11 @@ static void repair_band(bk_state *s, bk_part *p, int r, int least, int *more) {
         if (!row[c])
             continue;
         if (count >= BK_SOON)
-            copy_content(&j->from, &j->to, j->blocks, j->w, j->h, j->split);
+            copy_content(&j->from, &j->to, j->blocks, j->w, j->h, j->split, j->left);
         bk_unit_area(s, r, c, &x, &y, &j->w, &j->h);
         j->blocks = row[c];
         j->split = split_at(s, c);
+        j->left = j->split + split_is_shared(s, c);
         j->to = content_now(s, r, c, x, y);
         j->from = content_older(s, p, r, c, x, y, j->w, j->h);
         ask_for(j);
@@ -2467,7 +2475,7 @@ static void repair_band(bk_state *s, bk_part *p, int r, int least, int *more) {
     }
     for (c = maxi(count - BK_SOON, 0); c < count; c++) {
         const bk_repair *j = &jobs[c % BK_SOON];
-        copy_content(&j->from, &j->to, j->blocks, j->w, j->h, j->split);
+        copy_content(&j->from, &j->to, j->blocks, j->w, j->h, j->split, j->left);
     }
     memcpy(s->broken + r * s->cols, row, (size_t)s->cols);
     grow_older(s, r, row, any != 0);
@@ -2766,6 +2774,7 @@ void bk_reset(bk_state *s) {
     s->frame += BK_HINT_FRAMES + 1; /* the motion of earlier frames is no longer worth trying */
     memset(&s->scene_x, 0, sizeof s->scene_x);
     memset(&s->scene_y, 0, sizeof s->scene_y);
+    s->scene_moves = 0;
     s->work = s->limited = 0;
     s->past_valid = 0;
     for (i = 0; i < 3; i++)
