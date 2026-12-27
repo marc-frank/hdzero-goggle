@@ -11,7 +11,9 @@
  *     frame n-1 <--ready---  finished
  *
  * A frame the repair cannot handle goes through the same way untouched, and so does every
- * frame while the repair takes too long (repair_budget.h). It never fails to hand a frame on.
+ * frame while the repair takes too long (repair_budget.h). It never fails to hand a frame on that
+ * was pushed. In heavy breakup it asks for some not to be (frame_repair_lets_go): that
+ * makes the time to repair the others.
  *
  * All calls for one frame_repair come from one thread. It does not touch the video input or
  * the encoders: who fetches, sends and releases frames is not its business.
@@ -40,6 +42,10 @@ frame_repair *frame_repair_create(const repair_options *options);
 /* Take the frame that waits out first (frame_repair_take): it is only forgotten here. NULL is
    ignored. */
 void frame_repair_destroy(frame_repair *r);
+
+/* A new frame has arrived. Returns true if it is to be let go: neither repaired nor sent, to make up for the time
+   the ones before it took. Else push it. */
+bool frame_repair_lets_go(frame_repair *r, const VIDEO_FRAME_INFO_S *frame);
 
 /* A new frame, which then waits. Returns true if another one was waiting: that is now finished
    and in *ready. */

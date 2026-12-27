@@ -53,6 +53,10 @@ void bk_destroy(bk_state *state);
  * Use after frames were skipped. */
 void bk_reset(bk_state *state);
 
+/* A frame was let go: it comes neither to bk_process_nv nor after it as the past. The next one is compared with the last that
+ * did, and everything in it has moved further. Call it once for each; after more than a few in a row, bk_reset is better. */
+void bk_let_go(bk_state *state);
+
 /* The longest a block may be repaired without a break, in frames (1..250; default 30): it is then shown as received until
  * it has been seen healthy. Set it from the frame rate. */
 void bk_set_max_hold(bk_state *state, int frames);

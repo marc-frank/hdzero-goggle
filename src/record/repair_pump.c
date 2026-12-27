@@ -343,6 +343,10 @@ static void *pump_main(void *arg) {
             send_overdue();
             continue;
         }
+        if (frame_repair_lets_go(pump.repair, &frame)) {
+            let_go(&frame);
+            continue;
+        }
         if (frame_repair_push(pump.repair, &frame, &ready))
             send_frame(&ready);
     }

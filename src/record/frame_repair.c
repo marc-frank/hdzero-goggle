@@ -54,7 +54,7 @@ struct frame_repair {
     bool said_no_address;
 
     /* for the log, since the last time */
-    unsigned frames, passed, limited, units;
+    unsigned frames, passed, let_go, limited, units;
     timing repair_time, osd_time;
     int osd_pixels;
 };
@@ -364,11 +364,26 @@ void frame_repair_destroy(frame_repair *r) {
     free(r);
 }
 
+static bool same_picture(const frame_repair *r, const VIDEO_FRAME_S *f) {
+    return f->mWidth == r->width && f->mHeight == r->height && f->mPixelFormat == r->format;
+}
+
+bool frame_repair_lets_go(frame_repair *r, const VIDEO_FRAME_INFO_S *frame) {
+    if (r->state == NULL || !r->waiting.present || r->restart || !same_picture(r, &frame->VFrame) ||
+        repair_budget_paused(&r->budget, repair_now_us()) || !repair_budget_let_go(&r->budget))
+        return false;
+    if (!repair_budget_clock(&r->budget, frame->VFrame.mpts))
+        r->restart = true;
+    bk_let_go(r->state);
+    r->let_go++;
+    return true;
+}
+
 bool frame_repair_push(frame_repair *r, const VIDEO_FRAME_INFO_S *frame, VIDEO_FRAME_INFO_S *ready) {
     const VIDEO_FRAME_S *f = &frame->VFrame;
     bool repaired, had_one;
 
-    if (f->mWidth != r->width || f->mHeight != r->height || f->mPixelFormat != r->format)
+    if (!same_picture(r, f))
         start_picture(r, f);
     if (r->writable && repair_given_up())
         stop_touching(r);
@@ -410,9 +425,9 @@ void frame_repair_skipped(frame_repair *r) {
 }
 
 void frame_repair_log(frame_repair *r) {
-    LOGD("breakup repair: %u frames (one every %d us), %u passed through; %u places repaired; "
+    LOGD("breakup repair: %u frames (one every %d us), %u passed through, %u more let go to make time; %u places repaired; "
          "%d us per frame, worst %d us; %u frames cut short, work limit %d",
-         r->frames, repair_budget_period_us(&r->budget), r->passed, r->units, timing_mean(&r->repair_time),
+         r->frames, repair_budget_period_us(&r->budget), r->passed, r->let_go, r->units, timing_mean(&r->repair_time),
          r->repair_time.worst_us, r->limited, repair_budget_work_limit(&r->budget));
     if (r->osd != NULL) {
         osd_reader_stats stats;
@@ -425,7 +440,7 @@ void frame_repair_log(frame_repair *r) {
     }
     if (r->passed == 0)
         repair_budget_forgive(&r->budget);
-    r->frames = r->passed = r->limited = r->units = 0;
+    r->frames = r->passed = r->let_go = r->limited = r->units = 0;
     memset(&r->repair_time, 0, sizeof r->repair_time);
     memset(&r->osd_time, 0, sizeof r->osd_time);
 }

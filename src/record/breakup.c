@@ -11,7 +11,7 @@
  *   previous frame explains it, once the motion there is followed, in its level and in its
  *   details; the same for the unit's other blocks, for those next to it and in a wide
  *   surrounding; and how much of all that looks broken. No single piece of evidence decides. What
- *   each is worth was learned from footage with known damage (tools/train) and is kept in
+ *   each is worth was learned from footage with known damage and is kept in
  *   breakup_weights.h, in whole numbers.
  *
  *   Broken blocks get their content from the previous frame, from where the motion around says it
@@ -96,6 +96,7 @@ static double bk_now(void) {
 #define BK_GOOD_ENOUGH_FROM 192
 #define BK_GOOD_ENOUGH_TO   512
 #define BK_HINT_FRAMES  8  /* for this many frames a macroblock's motion is still worth trying */
+#define BK_FURTHEST     4  /* frames: the motion since a past further back than this is not reckoned with */
 #define BK_SAMPLES_WIDE 8  /* macroblocks sampled to estimate the scene's motion: 8 x 5 */
 #define BK_SAMPLES_HIGH 5
 #define BK_SAMPLES_AGREE 8  /* so many must say the same before it is believed */
@@ -107,7 +108,7 @@ _Static_assert(BK_MOST_UNITS <= 32 * 8, "a row's units, eight at a time, are cou
 
 /*
  * What each kind of work counts for against the limit (bk_set_work_limit): roughly the time it
- * takes on the goggles' processor (see live/tools/gem5/README.md).
+ * takes on the goggles' processor.
  */
 #define BK_WORK_JUDGE   1  /* one block the filter leaves open */
 #define BK_WORK_REPAIR  3  /* one unit copied */
@@ -233,6 +234,7 @@ struct bk_state {
     int max_hold;
     int work_limit;         /* per frame, see bk_set_work_limit; never above what a frame can ask for */
     int past_valid;         /* small_past is the frame before (or was taken as the first) */
+    int distance, last_distance; /* how many frames ago the past was: now, and for the frame before (see bk_let_go) */
     int work, limited;      /* of the latest frame */
     /* the scene's motion in this frame, small pixels: a shift, and how it changes from unit to unit (turning and
      * coming closer look like that). At unit (r, c): shift + per_col * c + per_row * r */
@@ -1181,6 +1183,25 @@ static void estimate_scene(bk_state *s) {
     spread_motion(s, &s->scene_y, s->scene_dy);
 }
 
+/* The past lies further back than it did for the frame before, or nearer: so does everything the motion then found is
+ * a guess for. */
+static void stretch_motion(bk_state *s) {
+    struct bk_plane *const planes[2] = {&s->scene_x, &s->scene_y};
+    const float by = (float)s->distance / (float)s->last_distance;
+    int i;
+    for (i = 0; i < 2; i++) {
+        planes[i]->shift *= by;
+        planes[i]->per_col *= by;
+        planes[i]->per_row *= by;
+    }
+    spread_motion(s, &s->scene_x, s->scene_dx);
+    spread_motion(s, &s->scene_y, s->scene_dy);
+    for (i = 0; i < s->mb_rows * s->mb_cols; i++) {
+        s->motion_x[i] = (int8_t)clampi(s->motion_x[i] * s->distance / s->last_distance, -BK_MAX_COARSE, BK_MAX_COARSE);
+        s->motion_y[i] = (int8_t)clampi(s->motion_y[i] * s->distance / s->last_distance, -BK_MAX_COARSE, BK_MAX_COARSE);
+    }
+}
+
 /* ---- the evidence of the past --------------------------------------------------------------- */
 
 /* The difference between two units of the small picture, block by block: pixel by pixel; its sum, with the sign; and
@@ -1394,7 +1415,7 @@ static void to_levels(const v8 *from, uint8_t (*to)[8], int count) {
 
 /*
  * A quick score of eight blocks: every piece of evidence adds slope * x + bend * x * x / 64, where x is its level counted
- * from the middle. The weights are scaled so that the sum fits 16 bits (tools/train checks it); `unit` turns it into
+ * from the middle. The weights are scaled so that the sum fits 16 bits (checked where they are made); `unit` turns it into
  * 1 / BK_QUICK_ONE.
  */
 static v8 quick_sum(v8 sum, const int8_t *slope, const int8_t *bend, const uint8_t (*levels)[8], int count) {
@@ -1443,7 +1464,7 @@ static v8 wide_score(const bk_quick *w, const uint8_t (*levels)[8], const uint8_
 /*
  * The judge: a small network of three layers, in whole numbers. Every input is a level, counted from the middle;
  * each neuron adds up its inputs times its weights and passes on what is above 0. The weights are scaled so that
- * nothing can overflow (tools/train checks it): in the first layer not within BK_NET_GROUP inputs in 16 bits.
+ * nothing can overflow (checked where they are made): in the first layer not within BK_NET_GROUP inputs in 16 bits.
  */
 static int judge(const bk_net *n, const int8_t *in) {
 #ifdef BK_NEON
@@ -2338,7 +2359,7 @@ static void grow_older(bk_state *s, int r, const uint8_t *repaired, int any) {
         for (c = 0; c < s->cols; c++)
             for (b = 0; repaired[c] && b < BK_PER_UNIT; b++)
                 if (repaired[c] >> b & 1)
-                    s->age[plane_of(b)][place(s, r, c, b)]++;
+                    s->age[plane_of(b)][place(s, r, c, b)] = (uint8_t)mini(s->age[plane_of(b)][place(s, r, c, b)] + s->distance, BK_LONGEST_HOLD + 1);
     for (k = 0; k < 3; k++) {
         const int wide = k ? s->cols : s->blocks;
         uint8_t *age = s->age[k] + block_at(s, k, r, 0);
@@ -2700,6 +2721,7 @@ bk_state *bk_create(int width, int height, bk_stretch across, bk_stretch down) {
     s->max_hold = BK_DEFAULT_MAX_HOLD;
     s->good_enough = BK_GOOD_ENOUGH_FROM;
     s->frame = BK_HINT_FRAMES + 1;
+    s->distance = s->last_distance = 1;
     s->threads = 1;
     bk_set_work_limit(s, 0);
     /* The seam: a whole number of macroblock rows, and where rows are stretched also of their groups, so
@@ -2751,6 +2773,8 @@ void bk_reset(bk_state *s) {
     memset(s->broken, 0, units);
     memset(s->distrust, 0, units);
 }
+
+void bk_let_go(bk_state *s) { s->distance = mini(s->distance + 1, BK_FURTHEST); }
 
 void bk_set_max_hold(bk_state *s, int frames) { s->max_hold = clampi(frames, 1, BK_LONGEST_HOLD); }
 
@@ -2876,6 +2900,8 @@ static int judge_frame(bk_state *s) {
     s->frame++;
     memset(s->broken, 0, (size_t)s->rows * s->cols);
     plan_parts(s);
+    if (s->distance != s->last_distance)
+        stretch_motion(s);
     BK_TIMED(1, "read", run_step(s, read_part));
     BK_TIMED(0, "scene", estimate_scene(s));
     BK_TIMED(3, "first", run_step(s, first_part));
@@ -2912,5 +2938,7 @@ int bk_process_nv(bk_state *s, uint8_t *luma, int luma_stride, uint8_t *chroma, 
     swap_pictures(&s->small, &s->small_past); /* this frame's small picture is the past of the next */
     swap_pictures(&s->small_colour, &s->small_past_colour);
     s->past_valid = 1;
+    s->last_distance = first ? 1 : s->distance;
+    s->distance = 1;
     return flagged;
 }
