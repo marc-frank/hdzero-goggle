@@ -28,10 +28,11 @@
 #define LEAST_PART 128
 #define TELLS_PART 64 /* a frame that did this part of the most tells what a unit takes */
 
-/* Strikes: a frame after which the thread is behind by more than a whole period is worth 2, any other takes 1 back. */
+/* Strikes: a frame after which the thread is behind by more than a whole period, and no less than before, is worth 2; any other
+   takes 1 back. (One that was held up once, for however long, catches up from then on.) */
 #define STRIKES_MAX 12
 
-#define UNTIMED_MAX 100 /* after so many frames the assumed frame rate has to do */
+#define UNTIMED_MAX 100 /* frames in a row without a usable timestamp: there is no point in reading them */
 
 #define PAUSE_MIN_S 5
 #define PAUSE_MAX_S 60
@@ -71,12 +72,15 @@ bool repair_budget_clock(repair_budget *b, uint64_t pts) {
 
     b->last_pts = pts;
     b->ticking = true;
+    b->missing = 0;
+    b->untimed++;
     if (first || step <= STEP_MIN_US || step >= STEP_MAX_US)
         return false;
 
     step_us = (int)step;
     if (b->period_us == 0) {
         b->period_us = step_us;
+        b->untimed = 0;
         return true;
     }
     if (step_us > b->period_us * GAP_PERIODS) {
@@ -86,7 +90,8 @@ bool repair_budget_clock(repair_budget *b, uint64_t pts) {
         }
         return false;
     }
-    b->gaps = 0;
+    b->gaps = b->untimed = 0;
+    b->missing = max_int((step_us + b->period_us / 2) / b->period_us - 1, 0);
     b->period_us = (b->period_us * 7 + step_us) / 8;
     return true;
 }
@@ -94,7 +99,7 @@ bool repair_budget_clock(repair_budget *b, uint64_t pts) {
 bool repair_budget_paused(repair_budget *b, int64_t now_us) {
     if (b->paused && now_us >= b->pause_end_us) {
         b->paused = false; /* whatever took the time may be over; if not, it stops again soon */
-        b->owed_us = b->behind_us = b->strikes = 0;
+        b->owed_us = b->behind_us = b->strikes = b->untimed = 0;
     }
     return b->paused;
 }
@@ -109,9 +114,15 @@ static int allowance(const repair_budget *b) {
     return max_int(repair_budget_period_us(b) * SHARE_PERCENT / 100, b->clean_us);
 }
 
-bool repair_budget_let_go(repair_budget *b) {
+bool repair_budget_let_go(repair_budget *b, uint64_t pts) {
     int allowed = allowance(b);
 
+    if (b->period_us != 0 && pts - b->last_pts >= (uint64_t)b->period_us * 3 / 2) {
+        /* one was lost at the input just before this one: that made up for it as well */
+        b->owed_us = max_int(b->owed_us - allowed, min_int(b->owed_us, 0));
+        b->gone = false;
+        return false;
+    }
     b->gone = !b->gone && b->owed_us >= allowed;
     if (!b->gone)
         return false;
@@ -145,9 +156,9 @@ static void learn(repair_budget *b, const repair_cost *cost) {
         /* (a frame that was held up by something else must not count for much) */
         off = b->clean_us != 0 ? cost->repair_us - b->clean_us : 0;
         b->clean_us = b->clean_us != 0 ? b->clean_us + min_int(off, b->clean_us / 2) / 8 : max_int(cost->repair_us, 1);
-    } else if (cost->work >= b->most_work / TELLS_PART) {
-        one = (int)min_int64((int64_t)(cost->repair_us - clean_us(b)) * 1000 / cost->work, UNIT_NS_MAX);
-        /* dearer than thought is believed sooner than cheaper */
+    } else if (cost->work >= b->most_work / TELLS_PART || cost->limited) { /* (limited: else a limit that is too low would stay so) */
+        one = (int)min_int64((int64_t)(cost->repair_us - clean_us(b)) * 1000 / cost->work, min_int(2 * b->unit_ns, UNIT_NS_MAX));
+        /* dearer than thought is believed sooner than cheaper, but not all at once: the frame may have been held up */
         b->unit_ns += (max_int(one, UNIT_NS_MIN) - b->unit_ns) / (one > b->unit_ns ? 2 : 8);
     }
 }
@@ -167,24 +178,31 @@ static void account(repair_budget *b, const repair_cost *cost) {
  * at the input. The work on damage cannot lead there, as each frame is allowed only what is left of the time.
  */
 int repair_budget_spent(repair_budget *b, const repair_cost *cost, int64_t now_us) {
-    int period = repair_budget_period_us(b), pause_s;
+    int period = repair_budget_period_us(b), before = b->behind_us, pause_s;
 
-    if (b->gaps > 0 || (b->period_us == 0 && ++b->untimed <= UNTIMED_MAX))
-        return 0; /* the frame rate is in doubt, or not known yet: nothing to judge against */
+    if (!repair_budget_untimed(b)) {
+        if (b->gaps > 0 || b->period_us == 0)
+            return 0; /* the frame rate is in doubt, or not known yet: nothing to judge against */
 
-    b->osd_us = cost->other_us;
-    account(b, cost);
-    learn(b, cost);
-
-    b->behind_us = min_int(max_int(b->behind_us + cost->repair_us + cost->other_us - period, 0), 4 * period);
-    b->strikes = b->behind_us > period ? b->strikes + 2 : max_int(b->strikes - 1, 0);
-    if (b->strikes < STRIKES_MAX)
-        return 0;
+        b->osd_us = cost->other_us;
+        if (cost->compared) {
+            account(b, cost);
+            learn(b, cost);
+        }
+        b->behind_us = min_int(max_int(before + cost->repair_us + cost->other_us - period, 0), 4 * period);
+        b->strikes = b->behind_us > period && b->behind_us >= before ? b->strikes + 2 : max_int(b->strikes - 1, 0);
+        if (b->strikes < STRIKES_MAX)
+            return 0;
+    }
     pause_s = b->pause_s;
     b->paused = true;
     b->pause_end_us = now_us + (int64_t)pause_s * 1000000;
     b->pause_s = min_int(pause_s * 2, PAUSE_MAX_S);
     return pause_s;
+}
+
+bool repair_budget_untimed(const repair_budget *b) {
+    return b->untimed > UNTIMED_MAX;
 }
 
 void repair_budget_forgive(repair_budget *b) {

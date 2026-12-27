@@ -429,7 +429,8 @@ static inline void ask_ahead(const uint8_t *in) { ask(in + BK_AHEAD); }
  * firmware is built with, then reads a few bytes more than the loop does, beyond the end of the picture. */
 #define BK_ONE_BY_ONE __asm__ volatile("")
 
-/* n luma pixels as sent, out of a row as shown that begins at a whole group of pixels */
+/* n luma pixels as sent, out of a row as shown that begins at a whole group of pixels. (clang's analyzer does not know that
+ * bk_create made sure the row as shown is long enough for n: hence the NOLINT.) */
 static void narrow_luma(const uint8_t *in, bk_stretch stretch, int n, uint8_t *out) {
     int x = 0;
     if (stretch == BK_4_FOR_3) {
@@ -446,7 +447,7 @@ static void narrow_luma(const uint8_t *in, bk_stretch stretch, int n, uint8_t *o
 #endif
         for (; x < n; x += 3, in += 4) {
             BK_ONE_BY_ONE;
-            out[x] = (uint8_t)nearer(in[0], in[1]);
+            out[x] = (uint8_t)nearer(in[0], in[1]); /* NOLINT(clang-analyzer-core.CallAndMessage) */
             out[x + 1] = (uint8_t)up(in[1], in[2]);
             out[x + 2] = (uint8_t)nearer(in[3], in[2]);
         }
@@ -463,7 +464,7 @@ static void narrow_luma(const uint8_t *in, bk_stretch stretch, int n, uint8_t *o
 #endif
         for (; x < n; x += 2, in += 3) {
             BK_ONE_BY_ONE;
-            out[x] = (uint8_t)nearer(in[0], in[1]);
+            out[x] = (uint8_t)nearer(in[0], in[1]); /* NOLINT(clang-analyzer-core.CallAndMessage) */
             out[x + 1] = (uint8_t)nearer(in[2], in[1]);
         }
     }

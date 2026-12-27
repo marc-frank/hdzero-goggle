@@ -148,8 +148,7 @@ static void check_source_signal(int vtmg_change) {
     if (g_setting.record.mode_manual && g_setting.record.repair_breakup && (g_source_info.source == SOURCE_HDZERO) &&
         vtmg_change && dvr_is_recording) {
         LOGI("HDZero VTMG change (M)");
-        dvr_cmd(DVR_STOP);
-        dvr_cmd(DVR_START);
+        dvr_restart();
     }
 
     // exit if no SD card or not in video mode

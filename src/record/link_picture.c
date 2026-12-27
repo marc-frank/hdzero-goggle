@@ -23,12 +23,12 @@
 /* Bars that are known are believed until something beside the picture is as bright as this. */
 #define NO_BAR 40
 
-/* So many frames in a row have to say so. The link never draws into the bars, not even when it breaks up: whatever
+/* So many frames in a row have to say so. (For bars, frames too dark to see an edge in are left out.) The link never draws into the bars, not even when it breaks up: whatever
    is there is the picture. */
 #define FRAMES_FOR_PICTURE   3
 #define FRAMES_FOR_BARS      8 /* the first time; then FRAMES_FOR_BARS_GROW times as many each time, up to the most */
 #define FRAMES_FOR_BARS_GROW 4
-#define FRAMES_FOR_BARS_MOST 2000
+#define FRAMES_FOR_BARS_MOST 300
 
 typedef struct {
     int darkest, brightest;
@@ -69,7 +69,7 @@ bool link_picture_look(link_picture *p, const uint8_t *luma, int stride) {
     static const int beside[] = {8, 72, 104, 1280 - 104 - SPOT, 1280 - 72 - SPOT, 1280 - 8 - SPOT};
     range sides = {255, 0};
     int left = 0, right = 0, y;
-    bool says_otherwise;
+    bool says_otherwise, dark_and_flat;
     unsigned i;
 
     if (p->width != 1280 || p->height != 720)
@@ -82,12 +82,15 @@ bool link_picture_look(link_picture *p, const uint8_t *luma, int stride) {
         left += begins_at(row, BAR, 1);
         right += begins_at(row, p->width - 1 - BAR, -1);
     }
+    dark_and_flat = sides.brightest <= BAR_BRIGHTEST && sides.brightest - sides.darkest <= BAR_UNEVEN;
     if (p->bars)
         says_otherwise = sides.brightest >= NO_BAR;
     else
-        says_otherwise = sides.brightest <= BAR_BRIGHTEST && sides.brightest - sides.darkest <= BAR_UNEVEN &&
-                         left >= EDGE_ROWS && right >= EDGE_ROWS;
-    p->against = says_otherwise ? p->against + 1 : 0;
+        says_otherwise = dark_and_flat && left >= EDGE_ROWS && right >= EDGE_ROWS;
+    if (says_otherwise)
+        p->against++;
+    else if (p->bars || !dark_and_flat)
+        p->against = 0;
     if (p->against < (p->bars ? FRAMES_FOR_PICTURE : p->needed))
         return false;
     if (p->bars) {

@@ -10,6 +10,7 @@
 
 #include "../conf/targets.h"
 
+#include "core/app_state.h"
 #include "core/msp_displayport.h"
 #include "core/settings.h"
 #include "driver/hardware.h"
@@ -461,5 +462,25 @@ void dvr_cmd(osd_dvr_cmd_t cmd) {
         }
     }
 
+    pthread_mutex_unlock(&dvr_mutex);
+}
+
+// Go on in a new file. All of it with dvr_mutex held, and dvr_is_recording stays true: so whoever stops the recording
+// meanwhile (the record button, the menu) waits, and then does stop it.
+void dvr_restart(void) {
+    pthread_mutex_lock(&dvr_mutex);
+    if (dvr_is_recording && g_app_state == APP_STATE_VIDEO) {
+        system_script(REC_STOP);
+        sleep(2); // wait for record process
+        if (g_app_state == APP_STATE_VIDEO && g_sdcard_enable && g_sdcard_ready && !sdcard_is_full()) {
+            dvr_update_record_conf();
+            usleep(100 * 1000);
+            system_script(REC_START);
+            dvr_recording_start = time(NULL);
+            sleep(2); // wait for record process
+        } else {
+            dvr_is_recording = false;
+        }
+    }
     pthread_mutex_unlock(&dvr_mutex);
 }

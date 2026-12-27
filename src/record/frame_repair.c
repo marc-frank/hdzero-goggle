@@ -290,7 +290,7 @@ static bool can_repair(frame_repair *r, const VIDEO_FRAME_S *f) {
    could not be touched. */
 static bool repair(frame_repair *r, const VIDEO_FRAME_S *f) {
     const VIDEO_FRAME_S *past;
-    int stride = (int)f->mWidth, flagged, osd_us, pause_s, x;
+    int stride = (int)f->mWidth, flagged, osd_us, pause_s, x, i;
     int64_t start = repair_now_us();
     repair_cost cost;
 
@@ -306,7 +306,9 @@ static bool repair(frame_repair *r, const VIDEO_FRAME_S *f) {
     bk_set_max_hold(r->state, repair_budget_max_hold(&r->budget));
     bk_set_work_limit(r->state, repair_budget_work_limit(&r->budget));
     past = r->waiting.present && !r->waiting.finished && !r->restart ? &r->waiting.frame.VFrame : NULL;
-    x = r->area.x; /* (the same in bytes for both planes: the colour has a pair for two pixels) */
+    for (i = 0; past != NULL && i < r->budget.missing; i++)
+        bk_let_go(r->state); /* lost at the input: the same to the repair */
+    x = r->area.x;           /* (the same in bytes for both planes: the colour has a pair for two pixels) */
     flagged = bk_process_nv(r->state, (uint8_t *)f->mpVirAddr[0] + x, stride, (uint8_t *)f->mpVirAddr[1] + x, stride,
                             past != NULL ? (const uint8_t *)past->mpVirAddr[0] + x : NULL, stride,
                             past != NULL ? (const uint8_t *)past->mpVirAddr[1] + x : NULL, stride, r->flags);
@@ -322,9 +324,11 @@ static bool repair(frame_repair *r, const VIDEO_FRAME_S *f) {
     cost.work = bk_last_work(r->state);
     cost.limited = bk_last_limited(r->state) != 0;
     r->limited += cost.limited ? 1 : 0;
-    /* (a frame without a past is only read: that says nothing about what others take) */
-    pause_s = past != NULL ? repair_budget_spent(&r->budget, &cost, repair_now_us()) : 0;
-    if (pause_s != 0)
+    cost.compared = past != NULL;
+    pause_s = repair_budget_spent(&r->budget, &cost, repair_now_us());
+    if (pause_s != 0 && repair_budget_untimed(&r->budget))
+        LOGW("breakup repair: frames arrive without usable times (pts %llu), off for %d s", (unsigned long long)f->mpts, pause_s);
+    else if (pause_s != 0)
         LOGW("breakup repair: too slow (%d us for a frame every %d us, and %d us for the OSD), off for %d s",
              cost.repair_us, repair_budget_period_us(&r->budget), osd_us, pause_s);
 
@@ -371,7 +375,7 @@ static bool same_picture(const frame_repair *r, const VIDEO_FRAME_S *f) {
 
 bool frame_repair_lets_go(frame_repair *r, const VIDEO_FRAME_INFO_S *frame) {
     if (r->state == NULL || !r->waiting.present || r->restart || !same_picture(r, &frame->VFrame) ||
-        repair_budget_paused(&r->budget, repair_now_us()) || !repair_budget_let_go(&r->budget))
+        repair_budget_paused(&r->budget, repair_now_us()) || !repair_budget_let_go(&r->budget, frame->VFrame.mpts))
         return false;
     if (!repair_budget_clock(&r->budget, frame->VFrame.mpts))
         r->restart = true;

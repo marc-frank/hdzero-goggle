@@ -31,7 +31,7 @@ typedef struct {
 typedef struct {
     int width, height, rows_sent;
     bool bars;   /* there are bars, as far as is known */
-    int against; /* frames in a row that say otherwise */
+    int against; /* frames in a row that say otherwise (not counting those that say nothing) */
     int needed;  /* so many have to, for bars to be believed: more each time they turned out to be none */
 } link_picture;
 
