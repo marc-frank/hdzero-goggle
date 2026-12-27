@@ -26,9 +26,10 @@
 
 typedef struct {
     int debug;              /* [vi] repair_debug in record.conf, for a first test on a device: */
-#define REPAIR_DEBUG_TINT 1 /* repaired blocks are tinted, so a recording shows where */
+#define REPAIR_DEBUG_TINT 1 /* what is repaired is tinted, so a recording shows where */
 #define REPAIR_DEBUG_IDLE 2 /* frames go through untouched: the path alone, without repair or OSD */
     bool osd;               /* [vi] repair_osd: lay the OSD over every frame */
+    int rows_sent;          /* [vi] repair_rows: how many rows of pixels the link sends in this camera mode */
 } repair_options;
 
 typedef struct frame_repair frame_repair;

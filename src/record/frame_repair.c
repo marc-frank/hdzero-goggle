@@ -3,6 +3,7 @@
 
 #include "breakup.h"
 #include "frame_cache.h"
+#include "link_picture.h"
 #include "osd_reader.h"
 #include "repair_budget.h"
 #include "repair_sys.h"
@@ -13,7 +14,7 @@
 
 #include <log/log.h>
 
-#define TINT 240 /* REPAIR_DEBUG_TINT: both colour values of a repaired block (a pink) */
+#define TINT 240 /* REPAIR_DEBUG_TINT: both colour values where something was repaired (a pink) */
 
 typedef struct {
     int count;
@@ -32,8 +33,10 @@ struct frame_repair {
 
     /* the repair */
     bk_state *state; /* NULL: frames go through unrepaired */
+    link_picture picture;
+    link_area area; /* what the repair works on; the state is made for it */
     repair_budget budget;
-    uint8_t *flags;         /* with REPAIR_DEBUG_TINT, per block: repaired in this frame, */
+    uint8_t *flags;         /* with REPAIR_DEBUG_TINT, per unit of 16 x 8 pixels sent: repaired in this frame, */
     uint8_t *waiting_flags; /* and in the frame that waits */
     bool restart;           /* the next frame has no past: the one before was not repaired, or is too old */
 
@@ -44,14 +47,14 @@ struct frame_repair {
         bool present;
         bool finished; /* nothing left to do on it but to send it */
         bool cached;   /* the CPU has read or written it since it was captured */
-        bool tint;     /* waiting_flags has blocks to tint */
+        bool tint;     /* waiting_flags has units to tint */
         int64_t since_us;
     } waiting;
 
     bool said_no_address;
 
     /* for the log, since the last time */
-    unsigned frames, passed, limited, blocks;
+    unsigned frames, passed, limited, units;
     timing repair_time, osd_time;
     int osd_pixels;
 };
@@ -67,7 +70,7 @@ static int timing_mean(const timing *t) {
     return t->count != 0 ? (int)(t->sum_us / t->count) : 0;
 }
 
-static int block_count(const frame_repair *r) {
+static int unit_count(const frame_repair *r) {
     return bk_rows(r->state) * bk_cols(r->state);
 }
 
@@ -87,18 +90,19 @@ static void stop_osd(frame_repair *r) {
 
 /* ---- finishing the frame that waits ----------------------------------------------------- */
 
-/* REPAIR_DEBUG_TINT: give every repaired block a colour cast. */
+/* REPAIR_DEBUG_TINT: give every repaired unit a colour cast. */
 static void tint(const frame_repair *r, const VIDEO_FRAME_S *f) {
-    int rows = bk_rows(r->state), cols = bk_cols(r->state), row, col, y;
+    int rows = bk_rows(r->state), cols = bk_cols(r->state), row, col;
 
     for (row = 0; row < rows; row++)
         for (col = 0; col < cols; col++) {
-            /* one block is 8 x 8 pixels: 4 rows of 4 colour pairs */
-            uint8_t *colour = (uint8_t *)f->mpVirAddr[1] + (size_t)(row * BK_BLOCK / 2) * f->mWidth + col * BK_BLOCK;
+            int x, y, width, height, line;
 
-            if (r->waiting_flags[row * cols + col])
-                for (y = 0; y < BK_BLOCK / 2; y++)
-                    memset(colour + (size_t)y * f->mWidth, TINT, BK_BLOCK);
+            if (!r->waiting_flags[row * cols + col])
+                continue;
+            bk_unit_area(r->state, row, col, &x, &y, &width, &height); /* (all even) */
+            for (line = y / 2; line < (y + height) / 2; line++)
+                memset((uint8_t *)f->mpVirAddr[1] + (size_t)line * f->mWidth + r->area.x + x, TINT, (size_t)width);
         }
 }
 
@@ -187,26 +191,28 @@ static bool known_layout(const VIDEO_FRAME_S *f) {
 }
 
 static void start_repair(frame_repair *r) {
-    r->state = bk_create((int)r->width, (int)r->height);
+    r->area = link_picture_area(&r->picture);
+    r->state = bk_create(r->area.width, (int)r->height, r->area.across, r->area.down);
     if (r->state == NULL) {
-        LOGE("breakup repair: cannot handle a %ux%u picture (or out of memory): frames pass through unrepaired",
-             r->width, r->height);
+        LOGE("breakup repair: out of memory: frames pass through unrepaired");
         return;
     }
+    LOGD("breakup repair: the link's picture is at x %d, %d wide, sent as %dx%d", r->area.x, r->area.width,
+         bk_cols(r->state) * 16, r->options.rows_sent);
     repair_budget_init(&r->budget, bk_most_work(r->state));
     /* the top and the bottom half of each frame at the same time, one on each core */
     if (bk_set_threads(r->state, 2) != 0)
         LOGW("breakup repair: on one core only");
     if (r->options.debug == REPAIR_DEBUG_TINT) {
-        r->flags = malloc((size_t)block_count(r));
-        r->waiting_flags = malloc((size_t)block_count(r));
+        r->flags = malloc((size_t)unit_count(r));
+        r->waiting_flags = malloc((size_t)unit_count(r));
         if (r->flags == NULL || r->waiting_flags == NULL) {
             free(r->flags);
             free(r->waiting_flags);
             r->flags = r->waiting_flags = NULL;
             LOGE("breakup repair: no memory for the tint");
         } else
-            LOGW("breakup repair: repair_debug=%d, repaired blocks are tinted", r->options.debug);
+            LOGW("breakup repair: repair_debug=%d, what is repaired is tinted", r->options.debug);
     }
 }
 
@@ -244,7 +250,22 @@ static void start_picture(frame_repair *r, const VIDEO_FRAME_S *f) {
             repair_give_up(); /* better an OSD without the repair than the other way round */
         }
     }
+    if (!link_picture_init(&r->picture, (int)r->width, (int)r->height, r->options.rows_sent)) {
+        LOGE("breakup repair: no telling what the link sent for a %ux%u picture (%d rows?): frames pass through unrepaired",
+             r->width, r->height, r->options.rows_sent);
+        return;
+    }
     start_repair(r);
+}
+
+/* The link's picture turned out to have bars beside it, or not to: go on with a repair for that. */
+static void restart_repair(frame_repair *r) {
+    finish_waiting(r); /* with the tint of the old one, before that goes */
+    r->waiting.tint = false;
+    stop_repair(r);
+    if (r->writable) /* (else the cache flush was refused just now) */
+        start_repair(r);
+    r->restart = true;
 }
 
 /* ---- the repair -------------------------------------------------------------------------- */
@@ -268,27 +289,32 @@ static bool can_repair(frame_repair *r, const VIDEO_FRAME_S *f) {
 /* Repair a frame in place against the one that waits, and finish that one. False if the frame
    could not be touched. */
 static bool repair(frame_repair *r, const VIDEO_FRAME_S *f) {
-    const VIDEO_FRAME_S *past = r->waiting.present && !r->waiting.finished && !r->restart ? &r->waiting.frame.VFrame : NULL;
-    int stride = (int)f->mWidth, flagged, osd_us, pause_s;
-    int64_t start;
+    const VIDEO_FRAME_S *past;
+    int stride = (int)f->mWidth, flagged, osd_us, pause_s, x;
+    int64_t start = repair_now_us();
     repair_cost cost;
 
-    bk_set_max_hold(r->state, repair_budget_max_hold(&r->budget));
-    bk_set_work_limit(r->state, repair_budget_work_limit(&r->budget));
-
-    start = repair_now_us();
     /* The input wrote this frame past the cache. Lines of the buffer that the CPU has fetched
        ahead on its own since it was last flushed are old: they go before the first read. */
     if (!flush(r, f))
         return false;
-    flagged = bk_process_nv(r->state, f->mpVirAddr[0], stride, f->mpVirAddr[1], stride,
-                            past != NULL ? past->mpVirAddr[0] : NULL, stride,
-                            past != NULL ? past->mpVirAddr[1] : NULL, stride, r->flags);
+    if (link_picture_look(&r->picture, f->mpVirAddr[0], stride)) {
+        restart_repair(r);
+        if (r->state == NULL)
+            return true; /* the CPU has read it, so it is to be flushed like the others */
+    }
+    bk_set_max_hold(r->state, repair_budget_max_hold(&r->budget));
+    bk_set_work_limit(r->state, repair_budget_work_limit(&r->budget));
+    past = r->waiting.present && !r->waiting.finished && !r->restart ? &r->waiting.frame.VFrame : NULL;
+    x = r->area.x; /* (the same in bytes for both planes: the colour has a pair for two pixels) */
+    flagged = bk_process_nv(r->state, (uint8_t *)f->mpVirAddr[0] + x, stride, (uint8_t *)f->mpVirAddr[1] + x, stride,
+                            past != NULL ? (const uint8_t *)past->mpVirAddr[0] + x : NULL, stride,
+                            past != NULL ? (const uint8_t *)past->mpVirAddr[1] + x : NULL, stride, r->flags);
     osd_us = finish_waiting(r);
     cost.repair_us = (int)(repair_now_us() - start) - osd_us;
     cost.other_us = osd_us;
     r->restart = false;
-    r->blocks += flagged > 0 ? (unsigned)flagged : 0; /* (never negative: the arguments were checked in can_repair) */
+    r->units += flagged > 0 ? (unsigned)flagged : 0; /* (never negative: the arguments were checked in can_repair) */
     timing_add(&r->repair_time, cost.repair_us);
     if (r->state == NULL)
         return true; /* the flush of the frame before was refused: this was the last one */
@@ -384,9 +410,9 @@ void frame_repair_skipped(frame_repair *r) {
 }
 
 void frame_repair_log(frame_repair *r) {
-    LOGD("breakup repair: %u frames (one every %d us), %u passed through; %u blocks repaired; "
+    LOGD("breakup repair: %u frames (one every %d us), %u passed through; %u places repaired; "
          "%d us per frame, worst %d us; %u frames cut short, work limit %d",
-         r->frames, repair_budget_period_us(&r->budget), r->passed, r->blocks, timing_mean(&r->repair_time),
+         r->frames, repair_budget_period_us(&r->budget), r->passed, r->units, timing_mean(&r->repair_time),
          r->repair_time.worst_us, r->limited, repair_budget_work_limit(&r->budget));
     if (r->osd != NULL) {
         osd_reader_stats stats;
@@ -399,7 +425,7 @@ void frame_repair_log(frame_repair *r) {
     }
     if (r->passed == 0)
         repair_budget_forgive(&r->budget);
-    r->frames = r->passed = r->limited = r->blocks = 0;
+    r->frames = r->passed = r->limited = r->units = 0;
     memset(&r->repair_time, 0, sizeof r->repair_time);
     memset(&r->osd_time, 0, sizeof r->osd_time);
 }

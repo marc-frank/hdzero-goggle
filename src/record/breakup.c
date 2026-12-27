@@ -1,29 +1,39 @@
 /*
  * See breakup.h. The method, in short:
  *
- *   no neighbours  at least three of a block's four borders show a step that the
- *                  pixels beside the border do not prepare for
- *   no past        nothing like the block was at or near that place in the last
- *                  good picture, nor in the frame before
+ *   The link carries the picture in units: 16 x 8 pixels of the picture as it is SENT, which are
+ *   two 8 x 8 blocks of luma and one block of each colour. These four break mostly independently
+ *   of each other, so each gets a verdict of its own. The picture that is SHOWN may be a stretched
+ *   one (960 pixels sent, 1280 shown), so the blocks are looked for in the picture brought back
+ *   to the size it was sent in.
  *
- * A block failing both is breakup and keeps its last good content, for a limited
- * number of frames.
+ *   What there is to say about a block: how far its borders jump; how lively it is; how well the
+ *   previous frame explains it, once the motion there is followed, in its level and in its
+ *   details; the same for the unit's other blocks, for those next to it and in a wide
+ *   surrounding; and how much of all that looks broken. No single piece of evidence decides. What
+ *   each is worth was learned from footage with known damage (tools/train) and is kept in
+ *   breakup_weights.h, in whole numbers.
  *
- * How a frame is handled, and what it costs. On the goggles' processor (in-order
- * cores, about 1 GB/s of memory copy) every pass over a whole picture is expensive,
- * so there is exactly one:
- *   1. The frame is read once, band by band (one row of blocks), and the border
- *      steps of every block are measured on the way, and a half-size copy of the
- *      luma is made for the motion search. Nothing else is copied.
- *   2. The scene's motion is estimated from a few dozen macroblocks.
- *   3. Only blocks with a step on their borders, or next to flagged ones, are
- *      compared with the past: their macroblock's motion is searched then (on the
- *      half-size pictures, settled at full size), and the block is compared with
- *      the previous frame, which the caller still holds.
- *   4. Broken blocks are copied from the previous frame into this one.
- * The previous frame is read only around the few blocks that need it.
+ *   Broken blocks get their content from the previous frame, from where the motion around says it
+ *   was; for a limited number of frames in a row.
+ *
+ * How a frame is handled, and what it costs. On the goggles' processor (in-order cores, about
+ * 1 GB/s of memory copy) every pass over a whole picture is expensive, so there is exactly one:
+ *   1. read: the frame is read once, band by band (one row of units). Each band is brought to the
+ *      size it was sent in, in a buffer that stays in the cache; there the steps at the borders are
+ *      measured, and a small picture is made: luma at half size, colour at half its own. Everything
+ *      up to the repairs works on those numbers and the small pictures.
+ *   2. scene: how the camera moved, from 40 samples.
+ *   3. first: every unit is compared with the previous small picture, following the motion, and
+ *      a quick score settles most of the blocks: clean. survey: what is usual around each place.
+ *   4. judge: a second quick score, which knows the surroundings, settles most of the rest. A small
+ *      neural network decides the closest calls, as many as there is time for (bk_set_work_limit).
+ *   5. repair: broken blocks are copied from the previous frame into this one, those first that
+ *      stand out most. Nothing else touches the previous frame at full size.
  */
 #include "breakup.h"
+
+#include "breakup_weights.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -38,8 +48,8 @@
 /* Per-stage timing, for benchmarks; compiled out unless BK_PROFILE is defined. */
 #ifdef BK_PROFILE
 #include <time.h>
-double bk_profile_seconds[16];
-const char *bk_profile_names[16];
+double bk_profile_seconds[24];
+const char *bk_profile_names[24];
 static double bk_now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -67,153 +77,315 @@ static double bk_now(void) {
             statement;                             \
     } while (0)
 
-#ifdef BK_STATS
-#include <stdio.h>
-#define BK_STATS_KEPT 13
-static long bk_stat[BK_STATS_KEPT];
-static const char *bk_stat_name[BK_STATS_KEPT] = {"frames", "over floor", "over threshold", "calm checks", "no neighbours",
-                                                  "no past measured", "coarse searches", "coarse sads", "quick compares", "motion settles",
-                                                  "run checks", "flagged", "quick looks"};
-#define BK_COUNT(k) (bk_stat[k]++)
-#else
-#define BK_COUNT(k) ((void)0)
-#endif
-
 #ifdef BK_THREADS
 #include <pthread.h>
 #include <signal.h>
 #endif
 
-#define BK_MB       16 /* motion is followed per macroblock: 2 x 2 blocks, one colour block wide */
+#define BK_BLOCK    8  /* the link's transform block, luma pixels as sent */
+#define BK_MB       16 /* motion is followed per macroblock: one unit wide, two high (link pixels) */
 #define BK_MAX_SIZE 4096
+#define BK_MOST_UNITS (BK_MAX_SIZE / 16)
 
-/*
- * Thresholds, in grey levels, kept as whole numbers so that nothing here needs floating
- * point. A border step is held in eighths of a grey level, the no-past measure in 64ths, and
- * a macroblock's motion residual as its sum over 64 pixels.
- */
-#define BK_STEP_UNIT                    8
-#define BK_UNEXPLAINED_UNIT             64
-#define BK_MIN_BORDER_STEP              (6 * BK_STEP_UNIT)
-#define BK_MIN_UNEXPLAINED              (24 * BK_UNEXPLAINED_UNIT)
-#define BK_CALM_BORDER_STEP             (3 * BK_STEP_UNIT)
-#define BK_CALM_UNEXPLAINED             (13 * BK_UNEXPLAINED_UNIT)
-/* Garbage: a likely motion leaves so much unexplained, behind such a border, that no motion will do. */
-#define BK_GARBAGE_UNEXPLAINED          (30 * BK_UNEXPLAINED_UNIT)
-#define BK_GARBAGE_BORDER_STEP          (12 * BK_STEP_UNIT)
-#define BK_BORDER_STEP_OVER_CALM        6 /* a step counts if it is more than this many times the calm level */
-/* The no-past measure counts if it is more than 5 times the calm level, where the calm level is
- * 1.5 times a macroblock's mean motion residual: 7.5 in all, written as 15 / 2. */
-#define BK_UNEXPLAINED_OVER_RESIDUAL_X2 15
-#define BK_NEIGHBOURHOOD                9 /* blocks; the calm level is the lower quartile over this square */
-#define BK_RUN_PASSES                   2
-#define BK_DEFAULT_MAX_HOLD             30
-#define BK_LONGEST_HOLD                 250 /* ages are kept in a byte */
+#define BK_DEFAULT_MAX_HOLD 30
+#define BK_LONGEST_HOLD     250 /* ages are kept in a byte */
 
-#define BK_MAX_WALK     8  /* half-size pixels the motion search may walk from its best guess */
-#define BK_MAX_COARSE   63 /* half-size pixels, either way */
-#define BK_GOOD_ENOUGH  64 /* a match this close (summed over 64 pixels) is not searched further */
+#define BK_MAX_COARSE   63 /* small pixels, either way */
+/* A match as close as is typical of the scene (the median of the frame before; summed over 64 small pixels, and between
+ * these) is not searched further, and is good enough for its units, too. */
+#define BK_GOOD_ENOUGH_FROM 192
+#define BK_GOOD_ENOUGH_TO   512
 #define BK_HINT_FRAMES  8  /* for this many frames a macroblock's motion is still worth trying */
 #define BK_SAMPLES_WIDE 8  /* macroblocks sampled to estimate the scene's motion: 8 x 5 */
 #define BK_SAMPLES_HIGH 5
+#define BK_SAMPLES_AGREE 8  /* so many must say the same before it is believed */
+#define BK_SMALLEST_SPLIT 20 /* bands; a picture with fewer is not worth two threads */
 
-#define BK_JUDGE_LAG 5 /* bands between reading one and judging one: see run_part */
-
-_Static_assert(BK_JUDGE_LAG == BK_NEIGHBOURHOOD / 2 + 1, "a band is judged once all its calm level looks at is complete");
-_Static_assert(BK_NEIGHBOURHOOD / 4 * 2 < BK_JUDGE_LAG, "the same for the macroblocks around");
-_Static_assert(2 * BK_MAX_COARSE + 1 <= INT8_MAX, "motion is kept in an int8_t, at full size plus one pixel");
+_Static_assert(BK_MAX_COARSE <= INT8_MAX, "motion is kept in an int8_t");
 _Static_assert(BK_LONGEST_HOLD < UINT8_MAX, "ages are kept in a uint8_t");
-
-enum { BK_NOT_MEASURED = 0,
-       BK_MEASURED = 1,
-       BK_SKIPPED = 2 }; /* SKIPPED: wanted, but the work limit does not allow an answer */
+_Static_assert(BK_MOST_UNITS <= 32 * 8, "a row's units, eight at a time, are counted in 32 bits (repair_band)");
 
 /*
  * What each kind of work counts for against the limit (bk_set_work_limit): roughly the time it
- * takes on the goggles' processor, where a unit is about 0.6 us (measured on the gem5 model, on
- * damaged video, one core; see live/tools/gem5/README.md).
+ * takes on the goggles' processor (see live/tools/gem5/README.md).
  */
-#define BK_WORK_LOOK    1  /* look_coarse: a macroblock's likely motion */
-#define BK_WORK_COMPARE 1  /* one block with the past, moved by that or by the motion searched for */
-#define BK_WORK_MOTION  10 /* find_motion: a macroblock's motion, searched and settled to the pixel */
-#define BK_WORK_REPAIR  5  /* flag: one block */
+#define BK_WORK_JUDGE   1  /* one block the filter leaves open */
+#define BK_WORK_REPAIR  3  /* one unit copied */
+
+/* The blocks of a unit, and the bits of its flags: two of luma, side by side, and one of each colour plane. */
+enum { BK_LEFT, BK_RIGHT, BK_COLOUR, BK_COLOUR_2, BK_PER_UNIT };
+#define BK_IS_COLOUR(b) ((b) >= BK_COLOUR)
+
+/* The evidence about a block, in the order of the tables in breakup_weights.h. There are two sets of tables, for
+ * luma and for colour blocks; "partner" is the unit's other luma block, or the other colour of the same one. */
+enum {
+    /* this frame alone */
+    BK_E_ACTIVITY, /* differences between neighbouring pixels inside the block */
+    BK_E_SECOND,   /* the second smallest step at its borders: a broken block jumps on more than one side */
+    BK_QUICK,      /* from here on what the quick scores go by */
+    BK_E_TOP = BK_QUICK, /* the steps at the block's borders */
+    BK_E_BOTTOM,
+    BK_E_LEFT,
+    BK_E_RIGHT,
+    BK_E_OTHERS, /* for luma the borders of both colours, for colour those of both luma blocks */
+    /* with the past */
+    BK_E_PAST_ACTIVITY, /* of the last good content at this place */
+    BK_E_UNLIKE,                   /* the difference to the past, pixel by pixel */
+    BK_E_LEVEL,                    /* the difference of the means: often a block has only the wrong level */
+    BK_E_UNLIKE_OTHERS,            /* the first of the two for the unit's other kind of blocks */
+    BK_QUICK_END,                  /* up to here */
+    /* and more about it */
+    BK_E_ROUGH = BK_QUICK_END, /* the difference to the past, but for its mean */
+    BK_E_NEAR_UNLIKE,   /* what is usual around here: the median of the eight blocks around, of the difference, */
+    BK_E_NEAR_ROUGH,    /* of its rough part, */
+    BK_E_LEVEL_APART,   /* and how far this block's level is from theirs */
+    BK_OWN,        /* how many there are up to here */
+    /* What the first opinions (the quick scores) of all blocks add up to. In heavy breakup most of the blocks right around
+     * may be broken, so the surroundings here are wide, and those that look broken count less. These are levels already. */
+    BK_E_WIDE_LEVEL = BK_OWN, /* how far this block's level is from what is usual there, */
+    BK_E_WIDE_UNLIKE,              /* the difference to the past usual there, */
+    BK_E_WIDE_ROUGH,               /* its rough part, */
+    BK_E_WIDE_DAMAGE,              /* and how much of them looks broken */
+    BK_E_FRAME_DAMAGE,             /* the same for the whole frame, */
+    BK_E_UNIT_DAMAGE,              /* for the unit's other blocks, */
+    BK_E_NEAR_DAMAGE,              /* and for the units next to this one */
+    BK_ALL
+};
+
+_Static_assert(BK_QUICK_END - BK_QUICK == BK_IN_FILTER && BK_ALL == BK_IN_JUDGE, "breakup_weights.h is for this evidence");
 
 /*
  * The frame is worked on in two parts, the top and the bottom half, which may run at the same
- * time on the processor's two cores. Each reads, measures and judges its own bands; the few
- * bands along the seam, whose judgement needs both, are judged once both are done. A part only
- * takes motion guesses from its own macroblock rows, so that the result does not depend on how
- * the parts are timed: one thread and two give the same answer.
+ * time on the processor's two cores. Each reads, measures and judges its own bands, step by step
+ * (run_step): no part begins a step before both have finished the one before. Within a step a part
+ * only uses what no part changes in it, or what is its own; so the result does not depend on how
+ * the parts are timed, and one thread and two give the same answer.
  */
+#define BK_AT_ONCE 8 /* units are judged eight at a time */
+enum { BK_LUMA_1, BK_LUMA_2, BK_GROUP_COLOUR, BK_GROUP_COLOUR_2, BK_GROUPS }; /* their blocks, in four groups of eight */
+
+/* One group of eight blocks the quick look has not settled: what it knows about them, for the judge. */
+typedef struct {
+    int16_t row, col; /* of the first of the units */
+    uint8_t group;
+    uint8_t open; /* a bit for each block still open */
+#ifdef BK_LOG
+    uint8_t settled, sifted;
+    int16_t quick[8];
+#endif
+    int16_t damage[8];
+    uint8_t levels[BK_IN_FILTER][8];
+} bk_open;
+
+/* The surroundings are added up in cells of 4 x 4 units, for each plane: weights, and weight times level, difference and
+ * rough part. */
+#define BK_CELL 4
+#define BK_SUM_ROWS 2 /* every second row of units tells enough */
+typedef struct {
+    int32_t sum[4][4]; /* each as four sums of a quarter, for the vectors' sake */
+} bk_cell;
+
+/* the four sums of a cell */
+typedef struct {
+    int32_t sum[4];
+} bk_total;
+
+/* and what is usual in a cell and the eight around it: a sum, and levels */
+typedef struct {
+    int16_t level, unlike, rough, damage;
+} bk_usual;
+
+/* What repairing a unit is worth (worth), counted in steps, and which calls are the closest (sift). */
+#define BK_UNSEEN      3  /* grey levels: a block no further from the older content is left as it is */
+#define BK_PLAIN       32 /* one that far away or further is as plain to see as any */
+#define BK_WORTH_STEPS 64
+#define BK_CLOSENESS   8 /* one step, in 1 / BK_QUICK_ONE of the score */
+#define BK_CLOSE_STEPS 64
+#define BK_SOON        3 /* so many repairs wait for the memory at a time */
+
 typedef struct bk_part {
-    int lo, hi;                /* bands it reads and measures */
-    int mb_lo, mb_hi;          /* macroblock rows it finds the motion of */
-    int judge_lo, judge_hi;    /* bands it judges */
-    int work, work_left;       /* done, and still allowed: see BK_WORK_LOOK */
-    int limited;               /* something was left undone for that reason */
-    int32_t *flagged, *let_go; /* its own stretch of the frame's lists */
-    int flagged_count, let_go_count;
-    int timed; /* counts towards the per-stage timing (BK_PROFILE) */
+    int lo, hi;          /* its bands */
+    int mb_lo, mb_hi;    /* macroblock rows it finds the motion of */
+    int work, work_left; /* done, and still allowed: see BK_WORK_JUDGE */
+    int limited;         /* something was left undone for that reason */
+    int flagged;         /* units repaired */
+    int timed;           /* counts towards the per-stage timing (BK_PROFILE) */
+    bk_open *open;       /* the groups with blocks still open, and how many */
+    int opens;
+    bk_cell *cells[3];         /* of the row of cells it is at */
+    uint32_t damage;           /* how broken all its blocks look, added up */
+    int close[BK_CLOSE_STEPS]; /* how many blocks are how close a call, by the second quick score */
+    int looks_broken;          /* units, by that score */
+    int worth[BK_WORTH_STEPS]; /* how many units are worth how much to repair */
+    uint8_t *luma_buffer, *colour_buffer; /* a band at the size sent, below the last two rows of the band before */
 } bk_part;
 
+#define BK_WITH_SCENE 127 /* moves like the scene */
+
 struct bk_state {
-    int width, height; /* luma */
-    int pairs;         /* colour pairs per row: width / 2 */
-    int rows, cols;    /* blocks */
-    int ccols;         /* colour blocks per row: cols / 2 */
-    int hw, hh;        /* luma at half size */
+    int width, height;       /* of the picture shown, luma */
+    bk_stretch across, down; /* how it was stretched from the one sent */
+    int lw;                  /* the picture sent: width; its height is 8 * rows, and what may be left over is ignored */
+    int rows, cols;          /* units */
+    int blocks;              /* luma blocks per row: 2 * cols */
+    int hw, hh;              /* the small picture: luma; the colour has hw bytes per row and hh / 2 rows */
     int mb_rows, mb_cols;
     int max_hold;
     int work_limit;         /* per frame, see bk_set_work_limit; never above what a frame can ask for */
-    int half_valid;         /* half_past is the frame before (or was taken as the first) */
+    int past_valid;         /* small_past is the frame before (or was taken as the first) */
     int work, limited;      /* of the latest frame */
-    int global_x, global_y; /* the scene's motion in this frame, half-size pixels */
-    uint32_t frame;         /* counts frames; motion and residuals carry the frame they were found in */
+    /* the scene's motion in this frame, small pixels: a shift, and how it changes from unit to unit (turning and
+     * coming closer look like that). At unit (r, c): shift + per_col * c + per_row * r */
+    struct bk_plane {
+        float shift, per_col, per_row;
+    } scene_x, scene_y;
+    int8_t *scene_dx, *scene_dy; /* that at every unit, in whole small pixels */
+    int good_enough;      /* how well following the motion explains a macroblock of this scene, see BK_GOOD_ENOUGH_FROM */
+    int scene_moves;      /* the scene's motion is not 0 */
+    int scene_still;      /* the samples say it stands still */
+    uint32_t scene_frame; /* the frame that was found in: badly damaged ones do not show it */
+    uint32_t frame;         /* counts frames; motion carries the frame it was found in */
 
     /* the frames of the current call */
     uint8_t *luma, *chroma;
     const uint8_t *past_luma, *past_chroma;
     int ls, cs, pls, pcs;
 
-    void *memory;                     /* everything below lives in this one allocation */
-    uint8_t *raw_luma;                /* what the blocks flagged last frame really contained (only those blocks are valid) */
-    uint8_t *raw_chroma;              /* the same for the colour pairs; both have a row of `width` bytes */
-    uint8_t *keep_luma, *keep_chroma; /* the same for the blocks flagged in this frame, for the next one */
-    uint8_t *half, *half_past;        /* luma at half size, of this frame and of the previous one */
-    int8_t *coarse_x, *coarse_y;      /* per macroblock, half-size pixels: where its content was in the previous frame */
-    uint32_t *coarse_frame;           /* the frame that was found in */
-    uint8_t *walked;                  /* found by a full search, not only by a quick look */
-    int8_t *motion_x, *motion_y;      /* the same in luma pixels, settled to the pixel when first needed */
-    uint32_t *motion_frame;
-    uint16_t *residual; /* per macroblock: difference left after following its motion, summed over 64 pixels */
+    void *memory; /* everything below lives in this one allocation */
+    /* small pictures: this frame, and the previous one as repaired */
+    uint8_t *small, *small_colour;
+    uint8_t *small_past, *small_past_colour;
 
-    uint16_t *border_step;   /* per block, in 1 / BK_STEP_UNIT grey levels */
-    uint16_t *colour_step;   /* scratch: per colour block, the two colour planes one after the other */
-    uint16_t *left_right[3]; /* per plane (luma, V, U): the step at each block's left border; rows of (blocks + 1) */
-    uint16_t *top_bottom[3]; /* per plane: the step at each block's top border; (rows + 1) rows */
-    int32_t *unexplained;    /* per block, in 1 / BK_UNEXPLAINED_UNIT grey levels; valid where measured */
-    uint8_t *measured;       /* per block: BK_NOT_MEASURED / BK_MEASURED / BK_SKIPPED this frame */
-    uint8_t *age, *broken, *seen;
-    uint8_t *distrust; /* per block: shown as received although it may be damaged; not held again until seen clean */
-    int any_distrust;
-    int32_t *flagged, *flagged_before, *frontier, *let_go; /* lists of block numbers */
-    int flagged_count, flagged_before_count, let_go_count;
+    int8_t *motion_x, *motion_y; /* per macroblock, small pixels: where its content was in the previous frame */
+    uint32_t *motion_frame;      /* the frame that was found in */
+    uint16_t *residual;          /* difference left after following it, summed over 64 pixels */
+
+    /*
+     * What is known about each block, plane by plane: luma, first and second colour of the pairs (plane_of, place).
+     * Where a block is in them says block_at(). They have room around the picture, as blocks are worked on eight at a time.
+     */
+    int pitch[3];            /* from one row to the next */
+    uint16_t *left_right[3]; /* the step at each block's left border, and at the last one's right */
+    uint16_t *top_bottom[3]; /* the step at each block's top border, and at the lowest one's bottom */
+    uint16_t *activity[3], *activity_past[3];
+    uint8_t *age[3];
+    int16_t *score[3]; /* above 0: breakup */
+    /* the difference to the past: pixel by pixel; but for its mean; and its sum. The blocks around the picture have those
+     * of the ones next to them */
+    int16_t *apart[3], *rough[3], *level[3];
+    int cell_rows, cell_cols;
+    bk_total *totals[3]; /* a row more than there are: where the two parts meet each has its own */
+    bk_usual *usual[3];
+    int frame_damage; /* as a level */
+    uint16_t *damage; /* per unit, added up over its blocks (256 each); in rows as for a colour, and as far around */
+    /* per macroblock with broken units: where to take its older content from; source_x may be BK_WITH_SCENE */
+    int8_t *source_x, *source_y;
+    uint32_t *source_frame; /* the frame that was found for */
+    /* per unit, a bit for each block */
+    uint8_t *broken;
+    uint8_t *distrust; /* held too long or not repaired in time, so shown as received until seen clean */
 
     int seam;        /* the first band of the bottom part; 0 = the frame is too small to split */
     bk_part part[2]; /* top, bottom */
-    bk_part whole;   /* the seam, the runs and the scene's motion: after the parts, on one thread */
+    bk_part whole;   /* for the scene's motion: on one thread */
     int threads;
+#ifdef BK_LOG
+    int32_t *log;  /* research: all evidence and the scores of every unit, BK_ALL + 3 numbers each */
+#endif
 #ifdef BK_THREADS
     pthread_t worker;
     pthread_mutex_t lock;
     pthread_cond_t wake, done;
+    void (*step)(bk_state *s, bk_part *p); /* what the worker is to do with its part */
     int started, job, finished, quit;
 #endif
 };
 
+/*
+ * Where block x of row r is in the tables of its plane. There is a row above the first and one below the last. A row
+ * starts with room for eight blocks, the last of which is the one left of the picture, and is a multiple of eight long: the
+ * two threads, each in its own rows, never touch the same numbers, even where eight reach beyond the picture.
+ */
+#define BK_LEAD 8
+static inline int block_at(const bk_state *s, int plane, int r, int x) { return (r + 1) * s->pitch[plane] + BK_LEAD + x; }
+
+/* ---- eight numbers at a time ----------------------------------------------------------------- */
+
+/*
+ * The evidence is worked out for eight blocks at a time, in vectors of 16 bits (GCC and Clang know +, -, & and the
+ * like for them). The few operations below exist as NEON instructions and in plain C, with the same results.
+ */
+#ifdef BK_NEON
+typedef int16x8_t v8;
+static inline v8 v_load(const void *from) { return vld1q_s16((const int16_t *)from); }
+static inline void v_store(void *to, v8 v) { vst1q_s16((int16_t *)to, v); }
+static inline v8 v_bytes(const uint8_t *from) { return vreinterpretq_s16_u16(vmovl_u8(vld1_u8(from))); }
+static inline v8 v_all(int v) { return vdupq_n_s16((int16_t)v); }
+static inline v8 v_min(v8 a, v8 b) { return vminq_s16(a, b); }
+static inline v8 v_max(v8 a, v8 b) { return vmaxq_s16(a, b); }
+static inline v8 v_abs(v8 v) { return vabsq_s16(v); }
+static inline v8 v_apart(v8 a, v8 b) { return vabdq_s16(a, b); }
+static inline v8 v_between(v8 a, v8 b) { return vhaddq_s16(a, b); }
+static inline v8 v_add_full(v8 a, v8 b) { return vqaddq_s16(a, b); }
+static inline v8 v_part(v8 a, v8 b) { return vqdmulhq_s16(a, b); }
+static inline v8 v_swap(v8 v) { return vrev32q_s16(v); }
+static inline v8 v_twice(v8 v, int upper) { int16x8x2_t z = vzipq_s16(v, v); return z.val[upper]; }
+static inline v8 v_pairs(v8 a, v8 b) {
+    return vcombine_s16(vpadd_s16(vget_low_s16(a), vget_high_s16(a)), vpadd_s16(vget_low_s16(b), vget_high_s16(b)));
+}
+static inline void v_store_bytes(uint8_t *to, v8 v) { vst1_u8(to, vmovn_u16(vreinterpretq_u16_s16(v))); }
+static inline v8 v_shift_right(v8 v, int by) { return vshlq_s16(v, vdupq_n_s16((int16_t)-by)); }
+/* a bit for each number that is not below the limit */
+static inline unsigned v_reach(v8 v, int limit) {
+    static const uint8_t bit[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x8_t m = vand_u8(vmovn_u16(vcgeq_s16(v, vdupq_n_s16((int16_t)limit))), vld1_u8(bit));
+    m = vpadd_u8(m, m);
+    m = vpadd_u8(m, m);
+    return vget_lane_u8(vpadd_u8(m, m), 0);
+}
+#else
+typedef int16_t v8 __attribute__((vector_size(16)));
+static inline v8 v_load(const void *from) { v8 v; memcpy(&v, from, sizeof v); return v; }
+static inline void v_store(void *to, v8 v) { memcpy(to, &v, sizeof v); }
+#define V_EACH(expression)     \
+    do {                       \
+        int16_t out_[8];       \
+        int i;                 \
+        for (i = 0; i < 8; i++) \
+            out_[i] = (int16_t)(expression); \
+        return v_load(out_);   \
+    } while (0)
+static inline v8 v_bytes(const uint8_t *from) { V_EACH(from[i]); }
+static inline v8 v_all(int v) { V_EACH(v); }
+static inline v8 v_min(v8 a, v8 b) { V_EACH(a[i] < b[i] ? a[i] : b[i]); }
+static inline v8 v_max(v8 a, v8 b) { V_EACH(a[i] > b[i] ? a[i] : b[i]); }
+static inline v8 v_abs(v8 v) { V_EACH(v[i] < 0 ? -v[i] : v[i]); }
+static inline v8 v_apart(v8 a, v8 b) { V_EACH(a[i] > b[i] ? a[i] - b[i] : b[i] - a[i]); }
+static inline v8 v_between(v8 a, v8 b) { V_EACH((a[i] + b[i]) >> 1); }
+static inline v8 v_add_full(v8 a, v8 b) { V_EACH(a[i] + b[i] > INT16_MAX ? INT16_MAX : a[i] + b[i] < INT16_MIN ? INT16_MIN : a[i] + b[i]); }
+static inline v8 v_part(v8 a, v8 b) { V_EACH((a[i] * b[i]) >> 15); } /* (never both the lowest number) */
+static inline v8 v_swap(v8 v) { V_EACH(v[i ^ 1]); }
+static inline v8 v_twice(v8 v, int upper) { V_EACH(v[4 * upper + i / 2]); }
+static inline v8 v_pairs(v8 a, v8 b) { V_EACH(i < 4 ? a[2 * i] + a[2 * i + 1] : b[2 * i - 8] + b[2 * i - 7]); }
+static inline void v_store_bytes(uint8_t *to, v8 v) {
+    int i;
+    for (i = 0; i < 8; i++)
+        to[i] = (uint8_t)v[i];
+}
+static inline v8 v_shift_right(v8 v, int by) { V_EACH(v[i] >> by); }
+static inline unsigned v_reach(v8 v, int limit) {
+    unsigned bits = 0;
+    int i;
+    for (i = 0; i < 8; i++)
+        bits |= (unsigned)(v[i] >= limit) << i;
+    return bits;
+}
+#endif
+
 static int absdiff(int a, int b) { return a > b ? a - b : b - a; }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int mini(int a, int b) { return a < b ? a : b; }
+static int maxi(int a, int b) { return a > b ? a : b; }
 
 #ifdef BK_NEON
 static int sum_lanes(uint16x8_t v) { /* one transfer to a core register, at the end */
@@ -230,7 +402,176 @@ static int excess(int a, int b, int m, int d) {
     return cross > beside ? cross - beside : 0;
 }
 
-/* ---- no neighbours: the border steps, measured as the frame is read ------------------------ */
+/* ---- from the picture shown to the picture sent -------------------------------------------- */
+
+/*
+ * The goggles stretch what the link sends: 3 pixels to 4, or 2 to 3. Averaging back undoes that
+ * well enough to put every border between two units where it was: between two pixels. All
+ * averages are the processor's halving adds, in SIMD and out of it alike.
+ */
+static int up(int a, int b) { return (a + b + 1) >> 1; }
+static int nearer(int a, int b) { return up(a, (a + b) >> 1); } /* three quarters a, one quarter b */
+
+/* Reading a picture is mostly waiting for the memory: ask for what comes this many bytes later. */
+#define BK_AHEAD 256
+static inline void ask(const uint8_t *at) {
+#ifdef BK_NEON
+    __builtin_prefetch(at);
+#else
+    (void)at;
+#endif
+}
+static inline void ask_ahead(const uint8_t *in) { ask(in + BK_AHEAD); }
+
+/* In a loop over what is left at the end of a row: keeps the compiler from making vectors of it by itself. GCC 6, which the
+ * firmware is built with, then reads a few bytes more than the loop does, beyond the end of the picture. */
+#define BK_ONE_BY_ONE __asm__ volatile("")
+
+/* n luma pixels as sent, out of a row as shown that begins at a whole group of pixels */
+static void narrow_luma(const uint8_t *in, bk_stretch stretch, int n, uint8_t *out) {
+    int x = 0;
+    if (stretch == BK_4_FOR_3) {
+#ifdef BK_NEON
+        for (; x + 48 <= n; x += 48, in += 64) {
+            ask_ahead(in);
+            uint8x16x4_t p = vld4q_u8(in);
+            uint8x16x3_t q;
+            q.val[0] = vrhaddq_u8(p.val[0], vhaddq_u8(p.val[0], p.val[1]));
+            q.val[1] = vrhaddq_u8(p.val[1], p.val[2]);
+            q.val[2] = vrhaddq_u8(p.val[3], vhaddq_u8(p.val[3], p.val[2]));
+            vst3q_u8(out + x, q);
+        }
+#endif
+        for (; x < n; x += 3, in += 4) {
+            BK_ONE_BY_ONE;
+            out[x] = (uint8_t)nearer(in[0], in[1]);
+            out[x + 1] = (uint8_t)up(in[1], in[2]);
+            out[x + 2] = (uint8_t)nearer(in[3], in[2]);
+        }
+    } else {
+#ifdef BK_NEON
+        for (; x + 32 <= n; x += 32, in += 48) {
+            ask_ahead(in);
+            uint8x16x3_t p = vld3q_u8(in);
+            uint8x16x2_t q;
+            q.val[0] = vrhaddq_u8(p.val[0], vhaddq_u8(p.val[0], p.val[1]));
+            q.val[1] = vrhaddq_u8(p.val[2], vhaddq_u8(p.val[2], p.val[1]));
+            vst2q_u8(out + x, q);
+        }
+#endif
+        for (; x < n; x += 2, in += 3) {
+            BK_ONE_BY_ONE;
+            out[x] = (uint8_t)nearer(in[0], in[1]);
+            out[x + 1] = (uint8_t)nearer(in[2], in[1]);
+        }
+    }
+}
+
+/* The same for a row of colour pairs; n in bytes. */
+static void narrow_colour(const uint8_t *in, bk_stretch stretch, int n, uint8_t *out) {
+    int x = 0, k;
+    if (stretch == BK_4_FOR_3) {
+#ifdef BK_NEON
+        for (; x + 48 <= n; x += 48, in += 64) {
+            ask_ahead(in);
+            uint16x8x4_t w = vld4q_u16((const uint16_t *)(const void *)in);
+            uint8x16_t a = vreinterpretq_u8_u16(w.val[0]), b = vreinterpretq_u8_u16(w.val[1]);
+            uint8x16_t c = vreinterpretq_u8_u16(w.val[2]), d = vreinterpretq_u8_u16(w.val[3]);
+            uint16x8x3_t q;
+            q.val[0] = vreinterpretq_u16_u8(vrhaddq_u8(a, vhaddq_u8(a, b)));
+            q.val[1] = vreinterpretq_u16_u8(vrhaddq_u8(b, c));
+            q.val[2] = vreinterpretq_u16_u8(vrhaddq_u8(d, vhaddq_u8(d, c)));
+            vst3q_u16((uint16_t *)(void *)(out + x), q);
+        }
+#endif
+        for (; x < n; x += 6, in += 8)
+            for (k = 0; k < 2; k++) {
+                BK_ONE_BY_ONE;
+                out[x + k] = (uint8_t)nearer(in[k], in[2 + k]);
+                out[x + 2 + k] = (uint8_t)up(in[2 + k], in[4 + k]);
+                out[x + 4 + k] = (uint8_t)nearer(in[6 + k], in[4 + k]);
+            }
+    } else {
+#ifdef BK_NEON
+        for (; x + 32 <= n; x += 32, in += 48) {
+            ask_ahead(in);
+            uint16x8x3_t w = vld3q_u16((const uint16_t *)(const void *)in);
+            uint8x16_t a = vreinterpretq_u8_u16(w.val[0]), b = vreinterpretq_u8_u16(w.val[1]), c = vreinterpretq_u8_u16(w.val[2]);
+            uint16x8x2_t q;
+            q.val[0] = vreinterpretq_u16_u8(vrhaddq_u8(a, vhaddq_u8(a, b)));
+            q.val[1] = vreinterpretq_u16_u8(vrhaddq_u8(c, vhaddq_u8(c, b)));
+            vst2q_u16((uint16_t *)(void *)(out + x), q);
+        }
+#endif
+        for (; x < n; x += 4, in += 6)
+            for (k = 0; k < 2; k++) {
+                BK_ONE_BY_ONE;
+                out[x + k] = (uint8_t)nearer(in[k], in[2 + k]);
+                out[x + 2 + k] = (uint8_t)nearer(in[4 + k], in[2 + k]);
+            }
+    }
+}
+
+/* n bytes of the average of two rows: phase 0 is mostly a, 1 half and half, 2 mostly b */
+static void blend_rows(const uint8_t *a, const uint8_t *b, int phase, int n, uint8_t *out) {
+    int x = 0;
+#ifdef BK_NEON
+    if (phase == 2) { /* the same the other way round */
+        const uint8_t *c = a;
+        a = b;
+        b = c;
+    }
+    for (; x + 64 <= n; x += 64) {
+        uint8x16_t p[4], q[4];
+        int k;
+        ask_ahead(a + x);
+        ask_ahead(b + x);
+        for (k = 0; k < 4; k++) {
+            p[k] = vld1q_u8(a + x + 16 * k);
+            q[k] = vld1q_u8(b + x + 16 * k);
+        }
+        if (phase != 1)
+            for (k = 0; k < 4; k++)
+                q[k] = vhaddq_u8(p[k], q[k]);
+        for (k = 0; k < 4; k++)
+            vst1q_u8(out + x + 16 * k, vrhaddq_u8(p[k], q[k]));
+    }
+    if (phase == 2)
+        phase = 0;
+#endif
+    for (; x < n; x++)
+        out[x] = (uint8_t)(phase == 1 ? up(a[x], b[x]) : phase == 0 ? nearer(a[x], b[x]) : nearer(b[x], a[x]));
+}
+
+/* How many of something shown make up `sent` of it as sent (a whole number of groups, or rounded down). */
+static int shown(int sent, bk_stretch stretch) {
+    return stretch == BK_4_FOR_3 ? sent * 4 / 3 : stretch == BK_3_FOR_2 ? sent * 3 / 2 : sent;
+}
+
+/* `count` rows of the picture as sent, from row `first`, to `out`, s->lw bytes each. `colour`: of the plane of colour pairs. */
+static void rows_as_sent(const bk_state *s, int colour, int first, int count, uint8_t *out) {
+    const uint8_t *plane = colour ? s->chroma : s->luma;
+    const int ps = colour ? s->cs : s->ls;
+    uint8_t mixed[BK_MAX_SIZE];
+    int y;
+    for (y = first; y < first + count; y++, out += s->lw) {
+        const uint8_t *row;
+        if (s->down == BK_4_FOR_3) {
+            row = plane + (size_t)(y / 3 * 4 + y % 3) * ps;
+            blend_rows(row, row + ps, y % 3, s->width, mixed);
+            row = mixed;
+        } else
+            row = plane + (size_t)y * ps;
+        if (s->across == BK_AS_SENT)
+            memcpy(out, row, (size_t)s->lw);
+        else if (colour)
+            narrow_colour(row, s->across, s->lw, out);
+        else
+            narrow_luma(row, s->across, s->lw, out);
+    }
+}
+
+/* ---- the borders, measured as the frame is read -------------------------------------------- */
 
 /*
  * A border step is how much the difference across a border exceeds the larger of the two
@@ -241,8 +582,7 @@ static int excess(int a, int b, int m, int d) {
  * of one border: half the arithmetic is wasted, against seven eighths when every column is
  * worked out. One load of 64 bytes covers eight borders of one row, and one cache line.
  */
-static void luma_sides(const uint8_t *band, int stride, int width, uint16_t *lr, const uint8_t *next_band,
-                       const uint8_t *past_next, int past_stride) {
+static void luma_sides(const uint8_t *band, int stride, int width, uint16_t *lr, const uint8_t *next_band) {
     const int cols = width / BK_BLOCK;
     int y, c;
 #ifdef BK_NEON
@@ -261,8 +601,6 @@ static void luma_sides(const uint8_t *band, int stride, int width, uint16_t *lr,
                 hi = vaddw_u8(hi, vget_high_u8(ex));
                 if (next_band)
                     __builtin_prefetch(next_band + y * stride + s);
-                if (past_next)
-                    __builtin_prefetch(past_next + y * past_stride + s + 2);
             }
             even = vuzpq_u16(lo, hi);
             vst1q_u16(lr + (s + 2) / BK_BLOCK, even.val[0]);
@@ -274,8 +612,6 @@ static void luma_sides(const uint8_t *band, int stride, int width, uint16_t *lr,
     }
 #endif
     (void)next_band;
-    (void)past_next;
-    (void)past_stride;
     for (c = 1; c < cols; c++) {
         const uint8_t *p = band + c * BK_BLOCK;
         int sum = 0;
@@ -317,8 +653,7 @@ static void luma_tops(const uint8_t *row, int stride, int width, uint16_t *tb) {
  * pairs wide (16 luma pixels) and 4 rows high. Sums over 4 rows are doubled, so that both
  * kinds of border are in eighths. The two planes' steps go to lr_a / lr_b in the pairs' order.
  */
-static void colour_sides(const uint8_t *band, int stride, int pairs, uint16_t *lr_a, uint16_t *lr_b, const uint8_t *next_band,
-                         const uint8_t *past_next, int past_stride) {
+static void colour_sides(const uint8_t *band, int stride, int pairs, uint16_t *lr_a, uint16_t *lr_b, const uint8_t *next_band) {
     const int ccols = pairs / 8, hb = BK_BLOCK / 2;
     int y, c;
 #ifdef BK_NEON
@@ -339,8 +674,6 @@ static void colour_sides(const uint8_t *band, int stride, int pairs, uint16_t *l
                 hi = vaddw_u8(hi, vget_high_u8(ex));
                 if (next_band)
                     __builtin_prefetch(next_band + y * stride + 2 * s);
-                if (past_next)
-                    __builtin_prefetch(past_next + y * past_stride + 2 * s + 4);
             }
             /* lanes of lo, as 32 bits: the (first, second) sums of chunk lanes 0..3; hi: 4..7. Borders are the even ones. */
             even = vuzpq_u32(vreinterpretq_u32_u16(lo), vreinterpretq_u32_u16(hi));
@@ -355,8 +688,6 @@ static void colour_sides(const uint8_t *band, int stride, int pairs, uint16_t *l
     }
 #endif
     (void)next_band;
-    (void)past_next;
-    (void)past_stride;
     for (c = 1; c < ccols; c++) {
         const uint8_t *p = band + 2 * 8 * c;
         int sa = 0, sb = 0;
@@ -401,28 +732,7 @@ static void colour_tops(const uint8_t *row, int stride, int pairs, uint16_t *tb_
     }
 }
 
-/* Per block, the second smallest of its four border steps: a high value means at least three borders jump. */
-static void second_smallest(const uint16_t *left_right, const uint16_t *top_bottom, int rows, int cols, uint16_t *out) {
-    int r, c;
-    for (r = 0; r < rows; r++) {
-        const uint16_t *left = left_right + r * (cols + 1), *top = top_bottom + r * cols, *bottom = top + cols;
-        uint16_t *to = out + r * cols;
-        c = 0;
-#ifdef BK_NEON
-        for (; c + 8 <= cols; c += 8) {
-            uint16x8_t l = vld1q_u16(left + c), rt = vld1q_u16(left + c + 1), t = vld1q_u16(top + c), b = vld1q_u16(bottom + c);
-            uint16x8_t low1 = vminq_u16(l, rt), high1 = vmaxq_u16(l, rt), low2 = vminq_u16(t, b), high2 = vmaxq_u16(t, b);
-            vst1q_u16(to + c, vminq_u16(vmaxq_u16(low1, low2), vminq_u16(high1, high2)));
-        }
-#endif
-        for (; c < cols; c++) {
-            int l = left[c], rt = left[c + 1], t = top[c], b = bottom[c];
-            int low1 = l < rt ? l : rt, high1 = l < rt ? rt : l, low2 = t < b ? t : b, high2 = t < b ? b : t;
-            int upper_low = low1 > low2 ? low1 : low2, lower_high = high1 < high2 ? high1 : high2;
-            to[c] = (uint16_t)(upper_low < lower_high ? upper_low : lower_high);
-        }
-    }
-}
+/* ---- the small picture ---------------------------------------------------------------------- */
 
 /*
  * One half-size pixel from a 2 x 2 square, the pair in each row averaged first, then the two
@@ -434,7 +744,7 @@ static uint8_t quad(const uint8_t *a, const uint8_t *b) {
 }
 
 /* `rows` rows of the half-size picture, out of 2 * rows rows of luma. */
-static void halve_rows(const uint8_t *src, int stride, int width, int rows, uint8_t *dst, const uint8_t *past_next) {
+static void halve_rows(const uint8_t *src, int stride, int width, int rows, uint8_t *dst) {
     int x, y;
     for (y = 0; y < rows; y++) {
         const uint8_t *a = src + (size_t)(2 * y) * stride, *b = a + stride;
@@ -443,92 +753,135 @@ static void halve_rows(const uint8_t *src, int stride, int width, int rows, uint
 #ifdef BK_NEON
         for (; x + 16 <= width / 2; x += 16) { /* as quad() */
             uint8x16x2_t p = vld2q_u8(a + 2 * x), q = vld2q_u8(b + 2 * x);
-            if (past_next && !(x & 63))
-                __builtin_prefetch(past_next + (size_t)y * (width / 2) + x);
             vst1q_u8(out + x, vrhaddq_u8(vrhaddq_u8(p.val[0], p.val[1]), vrhaddq_u8(q.val[0], q.val[1])));
         }
 #endif
         for (; x < width / 2; x++)
             out[x] = quad(a + 2 * x, b + 2 * x);
     }
-    (void)past_next;
 }
 
-/*
- * Ask for the previous frame's band r (luma, colour, and the half-size rows) to be brought into
- * the cache while the current band is worked on. Reading two frames at once defeats the
- * processor's own prefetcher, which follows one stream; without this every line of the
- * previous frame would be a separate wait on memory.
- */
-static void prefetch_past(const bk_state *s, int r) {
+/* `rows` rows of the small picture's colour (pairs, `width` / 2 bytes), out of 2 * rows rows of `width` bytes. */
+static void halve_colour(const uint8_t *src, int stride, int width, int rows, uint8_t *dst) {
+    int x, y, k;
+    for (y = 0; y < rows; y++) {
+        const uint8_t *a = src + (size_t)(2 * y) * stride, *b = a + stride;
+        uint8_t *out = dst + (size_t)y * (width / 2);
+        x = 0;
 #ifdef BK_NEON
-    int x, y;
-    for (y = 0; y < BK_BLOCK; y++) {
-        const uint8_t *row = s->past_luma + (size_t)(r * BK_BLOCK + y) * s->pls;
-        for (x = 0; x < s->width; x += 64)
-            __builtin_prefetch(row + x);
-    }
-    for (y = 0; y < BK_BLOCK / 2; y++) {
-        const uint8_t *row = s->past_chroma + (size_t)(r * BK_BLOCK / 2 + y) * s->pcs;
-        const uint8_t *half = s->half_past + (size_t)(r * BK_BLOCK / 2 + y) * s->hw;
-        for (x = 0; x < s->width; x += 64)
-            __builtin_prefetch(row + x);
-        for (x = 0; x < s->hw; x += 64)
-            __builtin_prefetch(half + x);
-    }
-#else
-    (void)s;
-    (void)r;
+        for (; x + 16 <= width / 2; x += 16) {
+            uint16x8x2_t p = vld2q_u16((const uint16_t *)(const void *)(a + 2 * x)), q = vld2q_u16((const uint16_t *)(const void *)(b + 2 * x));
+            uint8x16_t upper = vrhaddq_u8(vreinterpretq_u8_u16(p.val[0]), vreinterpretq_u8_u16(p.val[1]));
+            uint8x16_t lower = vrhaddq_u8(vreinterpretq_u8_u16(q.val[0]), vreinterpretq_u8_u16(q.val[1]));
+            vst1q_u8(out + x, vrhaddq_u8(upper, lower));
+        }
 #endif
-}
-
-/* Read band r of the frame (luma rows 8r .. 8r + 7): the steps at its side borders and at its
- * top border, and its half-size picture. */
-static void band_tops(bk_state *s, const bk_part *p, int r) {
-    const uint8_t *band = s->luma + (size_t)(r * BK_BLOCK) * s->ls;
-    const uint8_t *cband = s->chroma + (size_t)(r * BK_BLOCK / 2) * s->cs;
-    BK_PART_TIMED(p, 11, "r.tops", luma_tops(band, s->ls, s->width, s->top_bottom[0] + r * s->cols));
-    BK_PART_TIMED(p, 12, "r.ctops", colour_tops(cband, s->cs, s->pairs, s->top_bottom[1] + r * s->ccols, s->top_bottom[2] + r * s->ccols));
-}
-
-static void read_band(bk_state *s, const bk_part *p, int r, int tops) {
-    const int lr_luma = s->cols + 1, lr_colour = s->ccols + 1;
-    const uint8_t *band = s->luma + (size_t)(r * BK_BLOCK) * s->ls;
-    const uint8_t *cband = s->chroma + (size_t)(r * BK_BLOCK / 2) * s->cs;
-    int last = r == s->rows - 1;
-    /* On the way, the next band of this frame is asked for, and the band of the past before this
-     * one: band r - 1 is measured right after this band is read, and asked for any earlier, its
-     * past would be pushed out of the second-level cache by then (shared with the other part at
-     * 1080p). All of it: asking only around the blocks that may be measured costs more in
-     * prefetch instructions than it saves in memory traffic (both tried in the gem5 model). */
-    const uint8_t *past_luma = r ? s->past_luma + (size_t)((r - 1) * BK_BLOCK) * s->pls : NULL;
-    const uint8_t *past_chroma = r ? s->past_chroma + (size_t)((r - 1) * BK_BLOCK / 2) * s->pcs : NULL;
-    const uint8_t *past_half = last ? NULL : s->half_past + (size_t)((r + 1) * BK_BLOCK / 2) * s->hw;
-    BK_PART_TIMED(p, 8, "r.sides", luma_sides(band, s->ls, s->width, s->left_right[0] + r * lr_luma, last ? NULL : band + BK_BLOCK * s->ls, past_luma, s->pls));
-    BK_PART_TIMED(p, 9, "r.halve", halve_rows(band, s->ls, s->width, BK_BLOCK / 2, s->half + (size_t)(r * BK_BLOCK / 2) * s->hw, past_half)); /* still in the cache */
-    BK_PART_TIMED(p, 10, "r.csides", colour_sides(cband, s->cs, s->pairs, s->left_right[1] + r * lr_colour, s->left_right[2] + r * lr_colour, last ? NULL : cband + (BK_BLOCK / 2) * s->cs, past_chroma, s->pcs));
-    if (tops) /* the two rows above this band were read a moment ago */
-        band_tops(s, p, r);
-}
-
-/* The border step of every block of band r; its bottom border is band r + 1's top, so this
- * comes once band r + 1 has been read. */
-static void band_steps(bk_state *s, int r) {
-    const int ccols = s->ccols;
-    uint16_t *a = s->colour_step + r * ccols, *b = s->colour_step + (s->rows + r) * ccols;
-    uint16_t *step = s->border_step + r * s->cols;
-    int c;
-    second_smallest(s->left_right[0] + r * (s->cols + 1), s->top_bottom[0] + r * s->cols, 1, s->cols, step);
-    second_smallest(s->left_right[1] + r * (ccols + 1), s->top_bottom[1] + r * ccols, 1, ccols, a);
-    second_smallest(s->left_right[2] + r * (ccols + 1), s->top_bottom[2] + r * ccols, 1, ccols, b);
-    /* luma on the 8 x 8 grid, colour on its own; one colour block covers two luma blocks */
-    for (c = 0; c < ccols; c++) {
-        uint16_t both = (uint16_t)(a[c] + b[c]);
-        if (both > step[2 * c])
-            step[2 * c] = both;
-        if (both > step[2 * c + 1])
-            step[2 * c + 1] = both;
+        for (; x < width / 2; x += 2)
+            for (k = 0; k < 2; k++)
+                out[x + k] = (uint8_t)up(up(a[2 * x + k], a[2 * x + 2 + k]), up(b[2 * x + k], b[2 * x + 2 + k]));
     }
+}
+
+/* What the first look wants to know about the inside of each block of a band, from its small picture. For the luma,
+ * and for both colours. */
+static void inside_luma(const uint8_t *small, int hw, uint16_t *activity) {
+    int x = 0, y, i;
+#ifdef BK_NEON
+    static const uint8_t inner[8] = {255, 255, 255, 0, 255, 255, 255, 0};
+    const uint8x16_t within = vcombine_u8(vld1_u8(inner), vld1_u8(inner));
+    for (; x + 16 <= hw; x += 16) { /* four blocks */
+        uint16x8_t lively = vdupq_n_u16(0);
+        uint8x16_t row = vld1q_u8(small + x);
+        for (y = 0; y < 4; y++) {
+            const uint8_t *p = small + y * hw + x;
+            lively = vpadalq_u8(lively, vandq_u8(vabdq_u8(row, vextq_u8(row, row, 1)), within));
+            if (y < 3) {
+                const uint8x16_t next = vld1q_u8(p + hw);
+                lively = vpadalq_u8(lively, vabdq_u8(row, next));
+                row = next;
+            }
+        }
+        vst1_u16(activity + x / 4, vpadd_u16(vget_low_u16(lively), vget_high_u16(lively)));
+    }
+#endif
+    for (; x < hw; x += 4) {
+        int lively = 0;
+        for (y = 0; y < 4; y++)
+            for (i = 0; i < 4; i++) {
+                const uint8_t *q = small + y * hw + x + i;
+                lively += (i < 3 ? absdiff(q[0], q[1]) : 0) + (y < 3 ? absdiff(q[0], q[hw]) : 0);
+            }
+        activity[x / 4] = (uint16_t)lively;
+    }
+}
+
+static void inside_colour(const uint8_t *small, int hw, uint16_t *const *activity) {
+    int x = 0, y, i, k;
+#ifdef BK_NEON
+    static const uint8_t inner[8] = {255, 255, 255, 0, 255, 255, 255, 0};
+    for (; x + 16 <= hw; x += 16) { /* two units */
+        const uint8x8x2_t a = vld2_u8(small + x), b = vld2_u8(small + hw + x);
+        for (k = 0; k < 2; k++) {
+            uint16x4_t lively = vpaddl_u8(vand_u8(vabd_u8(a.val[k], vext_u8(a.val[k], a.val[k], 1)), vld1_u8(inner)));
+            lively = vpadal_u8(lively, vand_u8(vabd_u8(b.val[k], vext_u8(b.val[k], b.val[k], 1)), vld1_u8(inner)));
+            lively = vpadal_u8(lively, vabd_u8(a.val[k], b.val[k]));
+            vst1_lane_u32((uint32_t *)(void *)(activity[k] + x / 8), vreinterpret_u32_u16(vpadd_u16(lively, lively)), 0);
+        }
+    }
+#endif
+    for (; x < hw; x += 8)
+        for (k = 0; k < 2; k++) {
+            int lively = 0;
+            for (y = 0; y < 2; y++)
+                for (i = 0; i < 8; i += 2) {
+                    const uint8_t *q = small + y * hw + x + k + i;
+                    lively += (i < 6 ? absdiff(q[0], q[2]) : 0) + (y < 1 ? absdiff(q[0], q[hw]) : 0);
+                }
+            activity[k][x / 8] = (uint16_t)lively;
+        }
+}
+
+/* Read band r of the frame: everything the first look needs but the steps at its bottom borders. */
+static void read_band(bk_state *s, const bk_part *p, int r) {
+    const int bh = BK_BLOCK, ch = BK_BLOCK / 2, direct = s->across == BK_AS_SENT && s->down == BK_AS_SENT;
+    uint16_t *const activity[2] = {s->activity[1] + block_at(s, 1, r, 0), s->activity[2] + block_at(s, 2, r, 0)};
+    uint8_t *small = s->small + (size_t)(r * 4) * s->hw, *small_colour = s->small_colour + (size_t)(r * 2) * s->hw;
+    const uint8_t *luma, *colour, *luma_next = NULL, *colour_next = NULL;
+    int ls, cs;
+    if (direct) { /* it is there already, with the rows above it */
+        ls = s->ls;
+        cs = s->cs;
+        luma = s->luma + (size_t)(r * bh) * ls;
+        colour = s->chroma + (size_t)(r * ch) * cs;
+        if (r + 1 < s->rows) {
+            luma_next = luma + bh * ls;
+            colour_next = colour + ch * cs;
+        }
+    } else {
+        /* the two rows above the band are in the buffer from the band before; a part's first band reads them itself */
+        uint8_t *l = p->luma_buffer, *c = p->colour_buffer;
+        const int more = r == p->lo && r > 0 ? 2 : 0;
+        ls = cs = s->lw;
+        if (r > p->lo) {
+            memcpy(l, l + bh * ls, 2 * (size_t)ls);
+            memcpy(c, c + ch * cs, 2 * (size_t)cs);
+        }
+        BK_PART_TIMED(p, 7, "r.sent", rows_as_sent(s, 0, r * bh - more, bh + more, l + (2 - more) * ls));
+        BK_PART_TIMED(p, 7, "r.sent", rows_as_sent(s, 1, r * ch - more, ch + more, c + (2 - more) * cs));
+        luma = l + 2 * ls;
+        colour = c + 2 * cs;
+    }
+    BK_PART_TIMED(p, 8, "r.sides", luma_sides(luma, ls, s->lw, s->left_right[0] + block_at(s, 0, r, 0), luma_next));
+    BK_PART_TIMED(p, 9, "r.csides", colour_sides(colour, cs, s->lw / 2, s->left_right[1] + block_at(s, 1, r, 0),
+                                                 s->left_right[2] + block_at(s, 2, r, 0), colour_next));
+    if (r > 0) {
+        BK_PART_TIMED(p, 10, "r.tops", luma_tops(luma, ls, s->lw, s->top_bottom[0] + block_at(s, 0, r, 0)));
+        BK_PART_TIMED(p, 11, "r.ctops", colour_tops(colour, cs, s->lw / 2, s->top_bottom[1] + block_at(s, 1, r, 0), s->top_bottom[2] + block_at(s, 2, r, 0)));
+    }
+    BK_PART_TIMED(p, 12, "r.small", halve_rows(luma, ls, s->lw, 4, small));
+    BK_PART_TIMED(p, 12, "r.small", halve_colour(colour, cs, s->lw, 2, small_colour));
+    BK_PART_TIMED(p, 13, "r.inside", inside_luma(small, s->hw, s->activity[0] + block_at(s, 0, r, 0)));
+    BK_PART_TIMED(p, 13, "r.inside", inside_colour(small_colour, s->hw, activity));
 }
 
 /* ---- motion, found only where it is needed ------------------------------------------------ */
@@ -543,62 +896,42 @@ static void sums_of_four(uint16x8_t a, uint16x8_t b, uint16x8_t c, uint16x8_t d,
 }
 #endif
 
-/* Sums of absolute differences, with fixed sizes. */
+/* The sum of absolute differences between 8 x 8 pixels: of every second row, times two, which tells as much. */
+#define BK_THIN 2
 static int sad_8x8(const uint8_t *a, int a_stride, const uint8_t *b, int b_stride) {
 #ifdef BK_NEON
     uint16x8_t even = vdupq_n_u16(0), odd = vdupq_n_u16(0); /* two chains, so that one need not wait for the other */
     int y;
-    for (y = 0; y < 8; y += 2, a += 2 * a_stride, b += 2 * b_stride) {
+    for (y = 0; y < 8; y += 2 * BK_THIN, a += 2 * BK_THIN * a_stride, b += 2 * BK_THIN * b_stride) {
         even = vabal_u8(even, vld1_u8(a), vld1_u8(b));
-        odd = vabal_u8(odd, vld1_u8(a + a_stride), vld1_u8(b + b_stride));
+        odd = vabal_u8(odd, vld1_u8(a + BK_THIN * a_stride), vld1_u8(b + BK_THIN * b_stride));
     }
-    return sum_lanes(vaddq_u16(even, odd));
+    return BK_THIN * sum_lanes(vaddq_u16(even, odd));
 #else
     int x, y, sum = 0;
-    for (y = 0; y < 8; y++, a += a_stride, b += b_stride)
+    for (y = 0; y < 8; y += BK_THIN, a += BK_THIN * a_stride, b += BK_THIN * b_stride)
         for (x = 0; x < 8; x++)
             sum += absdiff(a[x], b[x]);
-    return sum;
-#endif
-}
-
-/* 16 wide, every second row: enough to choose between neighbouring positions */
-static int sad_16x8(const uint8_t *a, int a_stride, const uint8_t *b, int b_stride) {
-#ifdef BK_NEON
-    uint16x8_t sum = vdupq_n_u16(0);
-    int y;
-    for (y = 0; y < 8; y++, a += 2 * a_stride, b += 2 * b_stride)
-        sum = vpadalq_u8(sum, vabdq_u8(vld1q_u8(a), vld1q_u8(b)));
-    return sum_lanes(sum);
-#else
-    int x, y, sum = 0;
-    for (y = 0; y < 8; y++, a += 2 * a_stride, b += 2 * b_stride)
-        for (x = 0; x < 16; x++)
-            sum += absdiff(a[x], b[x]);
-    return sum;
+    return BK_THIN * sum;
 #endif
 }
 
 /*
  * The same sums for the four positions next to b: one to the right, left, below and above (in
- * that order, into out). The rows of b are loaded once for all four. The caller makes sure all
- * four lie inside the picture.
+ * that order, into out). The caller makes sure all four lie inside the picture.
  */
 static void sad_8x8_cross(const uint8_t *a, int a_stride, const uint8_t *b, int b_stride, int *out) {
 #ifdef BK_NEON
     uint16x8_t right = vdupq_n_u16(0), left = right, below = right, above = right;
-    uint8x8_t centre_above = vld1_u8(b - b_stride), centre = vld1_u8(b);
     int y;
-    for (y = 0; y < 8; y++, a += a_stride, b += b_stride) {
-        uint8x8_t now = vld1_u8(a), centre_below = vld1_u8(b + b_stride);
+    for (y = 0; y < 8; y += BK_THIN, a += BK_THIN * a_stride, b += BK_THIN * b_stride) {
+        const uint8x8_t now = vld1_u8(a);
         right = vabal_u8(right, now, vld1_u8(b + 1));
         left = vabal_u8(left, now, vld1_u8(b - 1));
-        below = vabal_u8(below, now, centre_below);
-        above = vabal_u8(above, now, centre_above);
-        centre_above = centre;
-        centre = centre_below;
+        below = vabal_u8(below, now, vld1_u8(b + b_stride));
+        above = vabal_u8(above, now, vld1_u8(b - b_stride));
     }
-    sums_of_four(right, left, below, above, out);
+    sums_of_four(vmulq_n_u16(right, BK_THIN), vmulq_n_u16(left, BK_THIN), vmulq_n_u16(below, BK_THIN), vmulq_n_u16(above, BK_THIN), out);
 #else
     out[0] = sad_8x8(a, a_stride, b + 1, b_stride);
     out[1] = sad_8x8(a, a_stride, b - 1, b_stride);
@@ -607,389 +940,572 @@ static void sad_8x8_cross(const uint8_t *a, int a_stride, const uint8_t *b, int 
 #endif
 }
 
-static void sad_16x8_cross(const uint8_t *a, int a_stride, const uint8_t *b, int b_stride, int *out) {
-#ifdef BK_NEON
-    uint16x8_t right = vdupq_n_u16(0), left = right, below = right, above = right;
-    int y;
-    for (y = 0; y < 8; y++, a += 2 * a_stride, b += 2 * b_stride) {
-        uint8x16_t now = vld1q_u8(a);
-        right = vpadalq_u8(right, vabdq_u8(now, vld1q_u8(b + 1)));
-        left = vpadalq_u8(left, vabdq_u8(now, vld1q_u8(b - 1)));
-        below = vpadalq_u8(below, vabdq_u8(now, vld1q_u8(b + b_stride)));
-        above = vpadalq_u8(above, vabdq_u8(now, vld1q_u8(b - b_stride)));
-    }
-    sums_of_four(right, left, below, above, out);
-#else
-    out[0] = sad_16x8(a, a_stride, b + 1, b_stride);
-    out[1] = sad_16x8(a, a_stride, b - 1, b_stride);
-    out[2] = sad_16x8(a, a_stride, b + b_stride, b_stride);
-    out[3] = sad_16x8(a, a_stride, b - b_stride, b_stride);
-#endif
-}
-
 /*
- * Where macroblock (mr, mc) lies, at half size (8 x 8); the last row and column are moved inside
- * the picture. (Macroblocks go by row and column, never by number: the goggles' compiler targets
- * a processor without division, and turning a number into a row and column takes a slow call.)
+ * Where macroblock (mr, mc) lies in the small picture (8 x 8); the last row is moved inside it.
+ * (Macroblocks go by row and column, never by number: the goggles' compiler targets a
+ * processor without division, and turning a number into a row and column takes a slow call.)
  */
-static void mb_half_origin(const bk_state *s, int mr, int mc, int *x0, int *y0) {
-    *x0 = mini(mc * (BK_MB / 2), s->hw - BK_MB / 2);
+static void mb_origin(const bk_state *s, int mr, int mc, int *x0, int *y0) {
+    *x0 = mc * (BK_MB / 2);
     *y0 = mini(mr * (BK_MB / 2), s->hh - BK_MB / 2);
 }
 
-/* The difference between a macroblock and the previous frame moved by (dx, dy), at half size; -1 if that leaves the picture. */
-static int coarse_cost(const bk_state *s, int x0, int y0, int dx, int dy) {
-    const int half = BK_MB / 2;
+/* The difference between a macroblock and the previous frame moved by (dx, dy); -1 if that leaves the picture. */
+static int mb_cost(const bk_state *s, const uint8_t *mb, int x0, int y0, int dx, int dy) {
+    const int size = BK_MB / 2;
     if (dx < -BK_MAX_COARSE || dx > BK_MAX_COARSE || dy < -BK_MAX_COARSE || dy > BK_MAX_COARSE ||
-        x0 + dx < 0 || x0 + dx + half > s->hw || y0 + dy < 0 || y0 + dy + half > s->hh)
+        x0 + dx < 0 || x0 + dx + size > s->hw || y0 + dy < 0 || y0 + dy + size > s->hh)
         return -1;
-    BK_COUNT(7);
-    return sad_8x8(s->half + (size_t)y0 * s->hw + x0, s->hw, s->half_past + (size_t)(y0 + dy) * s->hw + x0 + dx, s->hw);
+    return sad_8x8(mb, s->hw, s->small_past + (size_t)(y0 + dy) * s->hw + x0 + dx, s->hw);
 }
 
-/* Places to try for a macroblock, in half-size pixels. */
-typedef struct {
-    int x, y;
-    int fit; /* how well it fitted where it comes from, at the end of a walk there; -1: not known */
-} bk_guess;
-
-typedef struct {
-    bk_guess at[6]; /* the scene's, its own, four neighbours' */
-    int count;
-} bk_guesses;
-
-/* Add a guess, unless it is staying put (always tried) or in the list already. */
-static void add_guess(bk_guesses *g, int x, int y, int fit) {
-    int j;
-    if (x == 0 && y == 0)
-        return;
-    for (j = 0; j < g->count; j++)
-        if (g->at[j].x == x && g->at[j].y == y)
-            return;
-    g->at[g->count].x = x;
-    g->at[g->count].y = y;
-    g->at[g->count++].fit = fit;
-}
-
-static int looked_at(const bk_state *s, int mb) { return s->coarse_frame[mb] == s->frame; }
-static int searched(const bk_state *s, int mb) { return looked_at(s, mb) && s->walked[mb]; }
-static int recent(const bk_state *s, int mb) { return s->frame - s->coarse_frame[mb] <= BK_HINT_FRAMES; }
-
-/* The scene's motion, and the latest known of this macroblock and its neighbours. Neighbours of
- * the other part are left out: it may be running. */
-static void collect_guesses(const bk_state *s, const bk_part *p, int mr, int mc, bk_guesses *g) {
-    const int mb = mr * s->mb_cols + mc, neighbours[4] = {-1, -s->mb_cols, 1, s->mb_cols};
-    const int there[4] = {mc > 0, mr > p->mb_lo, mc < s->mb_cols - 1, mr < p->mb_hi - 1};
-    int k;
-    g->count = 0;
-    add_guess(g, s->global_x, s->global_y, -1);
-    if (recent(s, mb))
-        add_guess(g, s->coarse_x[mb], s->coarse_y[mb], -1);
-    for (k = 0; k < 4; k++) {
-        int other = mb + neighbours[k];
-        if (there[k] && recent(s, other))
-            add_guess(g, s->coarse_x[other], s->coarse_y[other], searched(s, other) ? s->residual[other] : -1);
-    }
-}
-
-/* From (x, y), which costs `best`, to the cheapest of the four places next to it, and on from
- * there, until none is cheaper. Returns the cost there. */
-static int walk_downhill(const bk_state *s, int x0, int y0, int *x, int *y, int best) {
+/* From (x, y), which costs `best`, to the cheapest of the four places next to it, if one is cheaper. Returns the cost
+ * there. */
+static int step_downhill(const bk_state *s, const uint8_t *mb, int x0, int y0, int *x, int *y, int best) {
     static const int step_x[4] = {1, -1, 0, 0}, step_y[4] = {0, 0, 1, -1};
-    int walked, moved = 1, k;
-    for (walked = 0; moved && walked < BK_MAX_WALK && best > BK_GOOD_ENOUGH; walked++) {
-        const int from_x = *x, from_y = *y;
-        int costs[4];
-        moved = 0;
-        if (from_x > -BK_MAX_COARSE && from_x < BK_MAX_COARSE && from_y > -BK_MAX_COARSE && from_y < BK_MAX_COARSE &&
-            x0 + from_x > 0 && x0 + from_x + BK_MB / 2 < s->hw && y0 + from_y > 0 && y0 + from_y + BK_MB / 2 < s->hh) {
-            BK_COUNT(7);
-            sad_8x8_cross(s->half + (size_t)y0 * s->hw + x0, s->hw, s->half_past + (size_t)(y0 + from_y) * s->hw + x0 + from_x,
-                          s->hw, costs); /* all four steps lie inside: worked out together */
-        } else
-            for (k = 0; k < 4; k++)
-                costs[k] = coarse_cost(s, x0, y0, from_x + step_x[k], from_y + step_y[k]);
+    const int from_x = *x, from_y = *y;
+    int costs[4], k;
+    if (best <= s->good_enough)
+        return best;
+    if (from_x > -BK_MAX_COARSE && from_x < BK_MAX_COARSE && from_y > -BK_MAX_COARSE && from_y < BK_MAX_COARSE &&
+        x0 + from_x > 0 && x0 + from_x + BK_MB / 2 < s->hw && y0 + from_y > 0 && y0 + from_y + BK_MB / 2 < s->hh)
+        sad_8x8_cross(mb, s->hw, s->small_past + (size_t)(y0 + from_y) * s->hw + x0 + from_x, s->hw, costs); /* all inside: together */
+    else
         for (k = 0; k < 4; k++)
-            if (costs[k] >= 0 && costs[k] < best) {
-                best = costs[k];
-                *x = from_x + step_x[k];
-                *y = from_y + step_y[k];
-                moved = 1;
-            }
-    }
+            costs[k] = mb_cost(s, mb, x0, y0, from_x + step_x[k], from_y + step_y[k]);
+    for (k = 0; k < 4; k++)
+        if (costs[k] >= 0 && costs[k] < best) {
+            best = costs[k];
+            *x = from_x + step_x[k];
+            *y = from_y + step_y[k];
+        }
     return best;
 }
 
-/*
- * Find roughly where a macroblock's content was in the previous frame, at half size: a quick look
- * tries a few guesses; a search then walks downhill from the best one, a pixel at a time. Motion
- * in a scene is smooth, so the guesses are usually right and the walk is short.
- */
-static void look_coarse(bk_state *s, const bk_part *p, int mr, int mc) {
-    const int mb = mr * s->mb_cols + mc;
-    int x0, y0, x = 0, y = 0, best, k, settled = 0;
-    bk_guesses g;
+/* (a scene that seems to move faster than this has not been understood; no sum of these overflows) */
+static float bounded(float v) { return v < -100 ? -100 : v > 100 ? 100 : v; }
+static int nearest(float v) { return (int)(v < 0 ? v - 0.5f : v + 0.5f); }
 
-    BK_COUNT(12);
-    mb_half_origin(s, mr, mc, &x0, &y0);
-    best = coarse_cost(s, x0, y0, 0, 0); /* staying put is always possible, and wins ties */
-    collect_guesses(s, p, mr, mc, &g);
-    for (k = 0; k < g.count && best > BK_GOOD_ENOUGH; k++) {
-        int cost = coarse_cost(s, x0, y0, g.at[k].x, g.at[k].y), fit = g.at[k].fit;
+/* How the scene moves at a unit, in whole small pixels. */
+static void scene_motion(const bk_state *s, int r, int c, int *x, int *y) {
+    *x = s->scene_dx[r * s->cols + c];
+    *y = s->scene_dy[r * s->cols + c];
+}
+
+/* That for all units, along one axis; worked out in 1/65536 pixels. */
+static void spread_motion(const bk_state *s, const struct bk_plane *v, int8_t *to) {
+    const int32_t step = (int32_t)(bounded(v->per_col) * 65536);
+    int r, c;
+    for (r = 0; r < s->rows; r++, to += s->cols) {
+        int32_t at = (int32_t)(bounded(v->shift + v->per_row * (float)r) * 65536) + 32768;
+        for (c = 0; c < s->cols; c++, at += step)
+            to[c] = (int8_t)clampi(at >> 16, -BK_MAX_COARSE, BK_MAX_COARSE);
+    }
+}
+
+/*
+ * Where a macroblock's content was in the previous frame. Motion in a scene is smooth: the best of
+ * a few guesses (staying put, the scene's motion, its own a few frames ago, that of its
+ * neighbours) is usually right, and one step downhill from there settles it.
+ */
+static void find_motion(bk_state *s, const bk_part *p, int mr, int mc) {
+    const int mb = mr * s->mb_cols + mc;
+    const int near[4] = {mb, mb - 1, mb - s->mb_cols, mb - s->mb_cols + 1};
+    const int there[4] = {1, mc > 0, mr > p->mb_lo, mr > p->mb_lo && mc < s->mb_cols - 1};
+    int x0, y0, x = 0, y = 0, best, cost, k, sx = 0, sy = 0;
+    const uint8_t *now;
+    mb_origin(s, mr, mc, &x0, &y0);
+    now = s->small + (size_t)y0 * s->hw + x0;
+    best = mb_cost(s, now, x0, y0, 0, 0); /* staying put is always possible, and wins ties */
+    if (best > s->good_enough && s->scene_moves)
+        scene_motion(s, 2 * mr, mc, &sx, &sy);
+    if (sx || sy) {
+        cost = mb_cost(s, now, x0, y0, sx, sy);
         if (cost >= 0 && cost < best) {
             best = cost;
-            x = g.at[k].x;
-            y = g.at[k].y;
-            /* A neighbour's motion, found by a walk that ended there, that fits here about as well
-             * as it did there: the walk would almost always end where it starts. */
-            settled = fit >= 0 && best <= fit + fit / 4 + BK_GOOD_ENOUGH / 4;
+            x = sx;
+            y = sy;
         }
     }
-    s->coarse_x[mb] = (int8_t)x;
-    s->coarse_y[mb] = (int8_t)y;
-    s->coarse_frame[mb] = s->frame;
+    for (k = 0; k < 4 && best > s->good_enough; k++) {
+        const int from = near[k];
+        if (!there[k] || s->frame - s->motion_frame[from] > BK_HINT_FRAMES)
+            continue;
+        if (s->motion_x[from] == x && s->motion_y[from] == y)
+            continue;
+        cost = mb_cost(s, now, x0, y0, s->motion_x[from], s->motion_y[from]);
+        if (cost >= 0 && cost < best) {
+            best = cost;
+            x = s->motion_x[from];
+            y = s->motion_y[from];
+        }
+    }
+    best = step_downhill(s, now, x0, y0, &x, &y, best);
+    s->motion_x[mb] = (int8_t)x;
+    s->motion_y[mb] = (int8_t)y;
+    s->motion_frame[mb] = s->frame;
     s->residual[mb] = (uint16_t)best;
-    s->walked[mb] = settled || best <= BK_GOOD_ENOUGH;
 }
 
-static void search_coarse(bk_state *s, const bk_part *p, int mr, int mc) {
-    const int mb = mr * s->mb_cols + mc;
-    int x0, y0, x, y;
+/* One sampled macroblock: the unit it begins with, where it came from, and how far to believe it. */
+typedef struct {
+    float r, c, x, y, weight;
+} bk_sample;
 
-    if (!looked_at(s, mb))
-        look_coarse(s, p, mr, mc);
-    if (s->walked[mb])
-        return;
-    BK_COUNT(6);
-    mb_half_origin(s, mr, mc, &x0, &y0);
-    x = s->coarse_x[mb];
-    y = s->coarse_y[mb];
-    s->residual[mb] = (uint16_t)walk_downhill(s, x0, y0, &x, &y, s->residual[mb]);
-    s->coarse_x[mb] = (int8_t)x;
-    s->coarse_y[mb] = (int8_t)y;
-    s->walked[mb] = 1;
-}
-
-static int motion_known(const bk_state *s, int mb) { return s->motion_frame[mb] == s->frame; }
-
-/* Settle a macroblock's motion to the pixel, at full size. Only needed where blocks are measured. */
-static void find_motion(bk_state *s, const bk_part *p, int mr, int mc) {
-    int mb = mr * s->mb_cols + mc, x0, y0, fx, fy, bx, by, dx, dy, best;
-    if (motion_known(s, mb))
-        return;
-    BK_COUNT(9);
-    search_coarse(s, p, mr, mc);
-    x0 = mini(mc * BK_MB, s->width - BK_MB);
-    y0 = mini(mr * BK_MB, s->height - BK_MB);
-    fx = bx = 2 * s->coarse_x[mb];
-    fy = by = 2 * s->coarse_y[mb];
-    best = sad_16x8(s->luma + (size_t)y0 * s->ls + x0, s->ls, s->past_luma + (size_t)(y0 + fy) * s->pls + x0 + fx, s->pls);
-    if (best > 2 * BK_GOOD_ENOUGH) {
-        static const int order[4] = {3, 1, 0, 2}, step_x[4] = {1, -1, 0, 0}, step_y[4] = {0, 0, 1, -1};
-        int costs[4], k;
-        if (x0 + fx > 0 && x0 + fx + BK_MB < s->width && y0 + fy > 0 && y0 + fy + BK_MB < s->height)
-            sad_16x8_cross(s->luma + (size_t)y0 * s->ls + x0, s->ls, s->past_luma + (size_t)(y0 + fy) * s->pls + x0 + fx,
-                           s->pls, costs);
-        else
-            for (k = 0; k < 4; k++) {
-                dx = fx + step_x[k];
-                dy = fy + step_y[k];
-                costs[k] = x0 + dx < 0 || x0 + dx + BK_MB > s->width || y0 + dy < 0 || y0 + dy + BK_MB > s->height
-                               ? -1
-                               : sad_16x8(s->luma + (size_t)y0 * s->ls + x0, s->ls,
-                                          s->past_luma + (size_t)(y0 + dy) * s->pls + x0 + dx, s->pls);
-            }
-        /* the row above; then left and right (one row); then the row below: stopping between rows once close enough */
-        for (k = 0; k < 4; k++) {
-            int j = order[k];
-            if (costs[j] >= 0 && costs[j] < best) {
-                best = costs[j];
-                bx = fx + step_x[j];
-                by = fy + step_y[j];
-            }
-            if (k != 1 && best <= 2 * BK_GOOD_ENOUGH)
-                break;
-        }
+/*
+ * The plane v = shift + per_col * c + per_row * r that fits the samples best, each counting by its
+ * weight; `of_y`: for their y motion. Returns 0 if they do not span one.
+ */
+static int fit_plane(const bk_sample *at, int n, int of_y, float *shift, float *per_col, float *per_row) {
+    float w = 0, mr = 0, mc = 0, mv = 0, rr = 0, cc = 0, rc = 0, rv = 0, cv = 0, det;
+    int i;
+    for (i = 0; i < n; i++) {
+        w += at[i].weight;
+        mr += at[i].weight * at[i].r;
+        mc += at[i].weight * at[i].c;
+        mv += at[i].weight * (of_y ? at[i].y : at[i].x);
     }
-    s->motion_x[mb] = (int8_t)bx;
-    s->motion_y[mb] = (int8_t)by;
-    s->motion_frame[mb] = s->frame;
-}
-
-/* A block of this macroblock is about to be repaired: what is known of its motion now is final. */
-static void keep_motion(bk_state *s, const bk_part *p, int mr, int mc) {
-    const int mb = mr * s->mb_cols + mc;
-    if (motion_known(s, mb))
-        return;
-    if (!looked_at(s, mb)) /* (only in the last row, at most once each: not counted as work) */
-        look_coarse(s, p, mr, mc);
-    s->walked[mb] = 1;
-    s->motion_x[mb] = (int8_t)(2 * s->coarse_x[mb]);
-    s->motion_y[mb] = (int8_t)(2 * s->coarse_y[mb]);
-    s->motion_frame[mb] = s->frame;
-}
-
-/* A macroblock's half-size picture, ahead of the band that makes it: for the samples below. */
-static void halve_mb(bk_state *s, int mr, int mc) {
-    int x0, y0, x, y;
-    mb_half_origin(s, mr, mc, &x0, &y0);
-    for (y = 0; y < BK_MB / 2; y++) {
-        const uint8_t *a = s->luma + (size_t)(2 * (y0 + y)) * s->ls + 2 * x0, *b = a + s->ls;
-        uint8_t *out = s->half + (size_t)(y0 + y) * s->hw + x0;
-        for (x = 0; x < BK_MB / 2; x++)
-            out[x] = quad(a + 2 * x, b + 2 * x);
+    if (w < 1.0f)
+        return 0;
+    mr /= w;
+    mc /= w;
+    mv /= w;
+    for (i = 0; i < n; i++) {
+        const float r = at[i].r - mr, c = at[i].c - mc, v = (of_y ? at[i].y : at[i].x) - mv;
+        rr += at[i].weight * r * r;
+        cc += at[i].weight * c * c;
+        rc += at[i].weight * r * c;
+        rv += at[i].weight * r * v;
+        cv += at[i].weight * c * v;
     }
+    det = rr * cc - rc * rc;
+    if (det < 1.0f)
+        return 0;
+    *per_row = (rv * cc - cv * rc) / det;
+    *per_col = (cv * rr - rv * rc) / det;
+    *shift = mv - *per_row * mr - *per_col * mc;
+    return 1;
 }
 
-/* The scene's motion: the middle of what a few dozen macroblocks spread over the picture find. */
-static void estimate_global(bk_state *s) {
-    int xs[BK_SAMPLES_WIDE * BK_SAMPLES_HIGH], ys[BK_SAMPLES_WIDE * BK_SAMPLES_HIGH];
-    int n = 0, i, j;
+/* A sample's distance from the scene's motion as known so far, squared. */
+static float off_scene(const bk_state *s, const bk_sample *at) {
+    const float dx = at->x - (s->scene_x.shift + s->scene_x.per_col * at->c + s->scene_x.per_row * at->r);
+    const float dy = at->y - (s->scene_y.shift + s->scene_y.per_col * at->c + s->scene_y.per_row * at->r);
+    return dx * dx + dy * dy;
+}
+
+static float median_of(const bk_sample *at, int n, int of_y) {
+    float v[BK_SAMPLES_WIDE * BK_SAMPLES_HIGH] = {0};
+    int i, j;
+    for (i = 0; i < n; i++) { /* insertion sort, n is at most 40 */
+        const float x = of_y ? at[i].y : at[i].x;
+        for (j = i; j > 0 && v[j - 1] > x; j--)
+            v[j] = v[j - 1];
+        v[j] = x;
+    }
+    return v[n / 2];
+}
+
+/*
+ * The scene's motion, from a few dozen macroblocks spread over the picture. Some of them are damaged, or
+ * follow something that moves by itself: the fit starts from the middle of them all, and in each
+ * round those far from it count less.
+ */
+static void estimate_scene(bk_state *s) {
+    bk_sample at[BK_SAMPLES_WIDE * BK_SAMPLES_HIGH];
+    int n = 0, i, j, x0, y0, round, agree = 0, still = 0;
+    struct bk_plane old_x, old_y;
     for (j = 0; j < BK_SAMPLES_HIGH; j++)
         for (i = 0; i < BK_SAMPLES_WIDE; i++) {
             int my = (2 * j + 1) * s->mb_rows / (2 * BK_SAMPLES_HIGH), mx = (2 * i + 1) * s->mb_cols / (2 * BK_SAMPLES_WIDE);
-            int mb = my * s->mb_cols + mx;
-            halve_mb(s, my, mx);
-            search_coarse(s, &s->whole, my, mx); /* (always the same number: not counted as work) */
-            xs[n] = s->coarse_x[mb];
-            ys[n++] = s->coarse_y[mb];
+            int mb = my * s->mb_cols + mx, x, y, lively;
+            const uint8_t *now;
+            mb_origin(s, my, mx, &x0, &y0);
+            now = s->small + (size_t)y0 * s->hw + x0;
+            lively = 0;
+            for (y = 0; y < BK_MB / 2; y++)
+                for (x = 0; x < BK_MB / 2; x++)
+                    lively += (x ? absdiff(now[y * s->hw + x], now[y * s->hw + x - 1]) : 0) + (y ? absdiff(now[y * s->hw + x], now[(y - 1) * s->hw + x]) : 0);
+            find_motion(s, &s->whole, my, mx);
+            /* a flat piece fits anywhere, and a broken one nowhere: neither says how the scene moves */
+            if (lively < 2 * 64 || s->residual[mb] > lively / 2 + 2 * 64)
+                continue;
+            at[n].r = (float)(2 * my);
+            at[n].c = (float)mx;
+            at[n].x = s->motion_x[mb];
+            at[n].y = s->motion_y[mb];
+            at[n++].weight = 1;
         }
-    /* the median of each: a little insertion sort, n is 40 */
-    for (i = 1; i < n; i++) {
-        int x = xs[i], y = ys[i];
-        for (j = i; j > 0 && xs[j - 1] > x; j--)
-            xs[j] = xs[j - 1];
-        xs[j] = x;
-        for (j = i; j > 0 && ys[j - 1] > y; j--)
-            ys[j] = ys[j - 1];
-        ys[j] = y;
-    }
-    s->global_x = xs[n / 2];
-    s->global_y = ys[n / 2];
-}
-
-/* ---- no past ------------------------------------------------------------------------------- */
-
-/*
- * How badly the previous frame explains a patch of `now`: per byte the better of the same place
- * and the place the motion points to, summed. 8 bytes wide (a luma block) or 16 (a colour block:
- * 8 pairs), h rows; the motion keeps the patch inside the picture.
- */
-static int patch_8(const uint8_t *now, int ns, const uint8_t *same, const uint8_t *moved, int ps, int h) {
-    int y;
-#ifdef BK_NEON
-    uint16x8_t total = vdupq_n_u16(0);
-    for (y = 0; y < h; y++, now += ns, same += ps, moved += ps) {
-        uint8x8_t n = vld1_u8(now);
-        total = vaddw_u8(total, vmin_u8(vabd_u8(n, vld1_u8(same)), vabd_u8(n, vld1_u8(moved))));
-    }
-    return sum_lanes(total);
-#else
-    int x, sum = 0;
-    for (y = 0; y < h; y++, now += ns, same += ps, moved += ps)
-        for (x = 0; x < 8; x++) {
-            int a = absdiff(now[x], same[x]), b = absdiff(now[x], moved[x]);
-            sum += a < b ? a : b;
+    /* Too few agree? Then the motion is taken to go on as it did, for a few frames: a badly damaged
+     * picture does not show it, but the camera does not stop for that. */
+    old_x = s->scene_x;
+    old_y = s->scene_y;
+    s->scene_still = 0;
+    if (n >= BK_SAMPLES_AGREE) {
+        s->scene_x.shift = median_of(at, n, 0);
+        s->scene_y.shift = median_of(at, n, 1);
+        s->scene_x.per_col = s->scene_x.per_row = s->scene_y.per_col = s->scene_y.per_row = 0;
+        for (round = 0; round < 4; round++) {
+            const float reach = round < 2 ? 36.0f : 4.0f; /* squared: how far off still counts half */
+            for (i = 0; i < n; i++)
+                at[i].weight = reach / (reach + off_scene(s, &at[i]));
+            if (!fit_plane(at, n, 0, &s->scene_x.shift, &s->scene_x.per_col, &s->scene_x.per_row) ||
+                !fit_plane(at, n, 1, &s->scene_y.shift, &s->scene_y.per_col, &s->scene_y.per_row))
+                break;
         }
-    return sum;
-#endif
-}
-
-static int patch_16(const uint8_t *now, int ns, const uint8_t *same, const uint8_t *moved, int ps, int h) {
-    int y;
-#ifdef BK_NEON
-    uint16x8_t total = vdupq_n_u16(0);
-    for (y = 0; y < h; y++, now += ns, same += ps, moved += ps) {
-        uint8x16_t n = vld1q_u8(now), d = vminq_u8(vabdq_u8(n, vld1q_u8(same)), vabdq_u8(n, vld1q_u8(moved)));
-        total = vpadalq_u8(total, d);
-    }
-    return sum_lanes(total);
-#else
-    int x, sum = 0;
-    for (y = 0; y < h; y++, now += ns, same += ps, moved += ps)
-        for (x = 0; x < 16; x++) {
-            int a = absdiff(now[x], same[x]), b = absdiff(now[x], moved[x]);
-            sum += a < b ? a : b;
+        for (i = 0; i < n; i++) {
+            agree += off_scene(s, &at[i]) < 2.5f;
+            still += at[i].x == 0 && at[i].y == 0;
         }
-    return sum;
-#endif
-}
-
-/*
- * The frame before, as it was received, is not kept: it equals the previous frame everywhere
- * except in the blocks that were flagged then, and those are kept in `raw`. These put it back
- * together for the rare patch that touches such a block. Luma pixel (x, y) is in block
- * (y / 8, x / 8); colour byte (x, y) in block (y / 4, x / 8).
- */
-static int touches_flagged(const bk_state *s, int x0, int y0, int w, int h, int colour) {
-    const int shift = colour ? 2 : 3; /* rows per block: 4 or 8 */
-    int r0 = y0 >> shift, r1 = (y0 + h - 1) >> shift, c0 = x0 / 8, c1 = (x0 + w - 1) / 8, r, c;
-    for (r = r0; r <= r1; r++)
-        for (c = c0; c <= c1; c++)
-            if (s->age[r * s->cols + c])
-                return 1;
-    return 0;
-}
-
-/* A patch of the frame before, put together in `patch` out of whole blocks' rows. Returns where in
- * it the patch begins; its rows are BK_PATCH_STRIDE apart. */
-#define BK_PATCH_STRIDE 24 /* 16 bytes that begin inside a block touch three of them */
-
-static const uint8_t *frame_before(const bk_state *s, int colour, int x0, int y0, int w, int h, uint8_t *patch) {
-    const uint8_t *past = colour ? s->past_chroma : s->past_luma, *raw = colour ? s->raw_chroma : s->raw_luma;
-    const int ps = colour ? s->pcs : s->pls, shift = colour ? 2 : 3, c0 = x0 / 8, c1 = (x0 + w - 1) / 8;
-    int y, c;
-    for (y = 0; y < h; y++) {
-        const uint8_t *age = s->age + (size_t)((y0 + y) >> shift) * s->cols;
-        const uint8_t *past_row = past + (size_t)(y0 + y) * ps, *raw_row = raw + (size_t)(y0 + y) * s->width;
-        for (c = c0; c <= c1; c++)
-            memcpy(patch + y * BK_PATCH_STRIDE + (c - c0) * 8, (age[c] ? raw_row : past_row) + c * 8, 8);
+        /* A few stray samples tilt the plane a little, and a picture that stands still would creep
+         * with every repair: standing still is given up only for a plane that explains clearly more. */
+        if (4 * still >= 3 * agree) {
+            memset(&s->scene_x, 0, sizeof s->scene_x);
+            memset(&s->scene_y, 0, sizeof s->scene_y);
+            agree = still;
+            s->scene_still = 2 * still >= n;
+        }
     }
-    return patch + x0 - c0 * 8;
+    if (agree >= BK_SAMPLES_AGREE && 2 * agree >= n)
+        s->scene_frame = s->frame;
+    else if (s->frame - s->scene_frame <= BK_HINT_FRAMES) {
+        s->scene_x = old_x;
+        s->scene_y = old_y;
+    } else {
+        memset(&s->scene_x, 0, sizeof s->scene_x);
+        memset(&s->scene_y, 0, sizeof s->scene_y);
+    }
+    s->scene_moves = s->scene_x.shift != 0 || s->scene_x.per_col != 0 || s->scene_x.per_row != 0 ||
+                     s->scene_y.shift != 0 || s->scene_y.per_col != 0 || s->scene_y.per_row != 0;
+    spread_motion(s, &s->scene_x, s->scene_dx);
+    spread_motion(s, &s->scene_y, s->scene_dy);
 }
 
-/* Where a block is, and where its content was: luma pixels; colour in bytes and rows. */
+/* ---- the evidence of the past --------------------------------------------------------------- */
+
+/* The difference between two units of the small picture, block by block: pixel by pixel; its sum, with the sign; and
+ * what is left of it without its mean. */
 typedef struct {
-    int lx, ly, dx, dy;
-    int cx, cy, cdx, cdy;
-} bk_place;
+    int16_t apart[BK_PER_UNIT], level[BK_PER_UNIT], rough[BK_PER_UNIT];
+} bk_unlike;
 
-/* The measure below, against the frame before the previous one. */
-static int unexplained_before(const bk_state *s, const bk_place *b) {
-    uint8_t same[BK_PATCH_STRIDE * BK_BLOCK], moved[BK_PATCH_STRIDE * BK_BLOCK];
-    int luma = patch_8(s->luma + (size_t)b->ly * s->ls + b->lx, s->ls,
-                       frame_before(s, 0, b->lx, b->ly, 8, BK_BLOCK, same),
-                       frame_before(s, 0, b->lx + b->dx, b->ly + b->dy, 8, BK_BLOCK, moved), BK_PATCH_STRIDE, BK_BLOCK);
-    int colour = patch_16(s->chroma + (size_t)b->cy * s->cs + b->cx, s->cs,
-                          frame_before(s, 1, b->cx, b->cy, 16, BK_BLOCK / 2, same),
-                          frame_before(s, 1, b->cx + b->cdx, b->cy + b->cdy, 16, BK_BLOCK / 2, moved), BK_PATCH_STRIDE, BK_BLOCK / 2);
-    return luma + 2 * colour;
+static void measure_unit(const uint8_t *a, const uint8_t *a_colour, int stride, const uint8_t *b, const uint8_t *b_colour, int b_stride, bk_unlike *u) {
+#ifdef BK_NEON
+    static const int16_t half[4] = {8, 8, 4, 4}, down[4] = {-4, -4, -3, -3};
+    int16x8_t d[6], apart, level, rough, apart2, level2, rough2, mean, mean2;
+    int16x8x2_t two;
+    int16x4_t of_four;
+    int k;
+#define BK_FOUR_SUMS(luma, colour)                                                                   \
+    (two = vuzpq_s16(colour, colour),                                                                \
+     vpadd_s16(vpadd_s16(vget_low_s16(luma), vget_high_s16(luma)), vpadd_s16(vget_low_s16(two.val[0]), vget_low_s16(two.val[1]))))
+    for (k = 0; k < 4; k++)
+        d[k] = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(a + k * stride), vld1_u8(b + k * b_stride)));
+    for (k = 0; k < 2; k++)
+        d[4 + k] = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(a_colour + k * stride), vld1_u8(b_colour + k * b_stride)));
+    level = vaddq_s16(vaddq_s16(d[0], d[1]), vaddq_s16(d[2], d[3]));
+    level2 = vaddq_s16(d[4], d[5]);
+    apart = vaddq_s16(vaddq_s16(vabsq_s16(d[0]), vabsq_s16(d[1])), vaddq_s16(vabsq_s16(d[2]), vabsq_s16(d[3])));
+    apart2 = vaddq_s16(vabsq_s16(d[4]), vabsq_s16(d[5]));
+    vst1_s16(u->apart, BK_FOUR_SUMS(apart, apart2));
+    of_four = BK_FOUR_SUMS(level, level2);
+    vst1_s16(u->level, of_four);
+    of_four = vshl_s16(vadd_s16(of_four, vld1_s16(half)), vld1_s16(down));
+    mean = vcombine_s16(vdup_lane_s16(of_four, 0), vdup_lane_s16(of_four, 1));
+    mean2 = vreinterpretq_s16_s32(vdupq_lane_s32(vreinterpret_s32_s16(of_four), 1));
+    rough = vabdq_s16(d[0], mean);
+    for (k = 1; k < 4; k++)
+        rough = vabaq_s16(rough, d[k], mean);
+    rough2 = vabaq_s16(vabdq_s16(d[4], mean2), d[5], mean2);
+    vst1_s16(u->rough, BK_FOUR_SUMS(rough, rough2));
+#undef BK_FOUR_SUMS
+#else
+    int apart[BK_PER_UNIT] = {0, 0, 0, 0}, level[BK_PER_UNIT] = {0, 0, 0, 0}, rough[BK_PER_UNIT] = {0, 0, 0, 0}, mean[BK_PER_UNIT], x, y, k;
+    for (y = 0; y < 4; y++)
+        for (x = 0; x < 8; x++) {
+            const int d = a[y * stride + x] - b[y * b_stride + x];
+            apart[x / 4] += abs(d);
+            level[x / 4] += d;
+        }
+    for (y = 0; y < 2; y++)
+        for (x = 0; x < 8; x++) {
+            const int d = a_colour[y * stride + x] - b_colour[y * b_stride + x];
+            apart[2 + (x & 1)] += abs(d);
+            level[2 + (x & 1)] += d;
+        }
+    for (k = 0; k < BK_PER_UNIT; k++)
+        mean[k] = BK_IS_COLOUR(k) ? (level[k] + 4) >> 3 : (level[k] + 8) >> 4;
+    for (y = 0; y < 4; y++)
+        for (x = 0; x < 8; x++)
+            rough[x / 4] += abs(a[y * stride + x] - b[y * b_stride + x] - mean[x / 4]);
+    for (y = 0; y < 2; y++)
+        for (x = 0; x < 8; x++)
+            rough[2 + (x & 1)] += abs(a_colour[y * stride + x] - b_colour[y * b_stride + x] - mean[2 + (x & 1)]);
+    for (k = 0; k < BK_PER_UNIT; k++) {
+        u->apart[k] = (int16_t)apart[k];
+        u->level[k] = (int16_t)level[k];
+        u->rough[k] = (int16_t)rough[k];
+    }
+#endif
 }
 
-/* Did the frame before differ from the previous one anywhere this block looks? */
-static int differed_before(const bk_state *s, const bk_place *b) {
-    return touches_flagged(s, b->lx, b->ly, 8, 8, 0) || touches_flagged(s, b->lx + b->dx, b->ly + b->dy, 8, 8, 0) ||
-           touches_flagged(s, b->cx, b->cy, 16, 4, 1) || touches_flagged(s, b->cx + b->cdx, b->cy + b->cdy, 16, 4, 1);
+/* The small pixels of a unit moved by (dx, dy), in the past. Returns 0 if that leaves the picture. */
+static int past_pixels(const bk_state *s, int r, int c, int dx, int dy, const uint8_t **luma, const uint8_t **colour) {
+    const int x = c * 8 + dx, y = r * 4 + dy;
+    int cx, cy;
+    if (x < 0 || y < 0 || x + 8 > s->hw || y + 4 > s->hh)
+        return 0;
+    cx = clampi(c * 8 + 2 * ((dx >= 0 ? dx + 1 : dx) / 2), 0, s->hw - 8); /* whole pairs */
+    cy = clampi(r * 2 + (dy >= 0 ? dy + 1 : dy) / 2, 0, s->hh / 2 - 2);
+    *luma = s->small_past + (size_t)y * s->hw + x;
+    *colour = s->small_past_colour + (size_t)cy * s->hw + cx;
+    return 1;
 }
 
-static void place_block(bk_place *b, int r, int c, int dx, int dy) {
-    b->lx = c * BK_BLOCK;
-    b->ly = r * BK_BLOCK;
-    b->dx = dx;
-    b->dy = dy;
-    b->cx = (c / 2) * 16;
-    b->cy = r * (BK_BLOCK / 2);
-    b->cdx = 2 * (dx / 2); /* whole pairs */
-    b->cdy = dy / 2;
+/* How a unit differs from the past, its macroblock's motion followed; where that leaves the picture, from the same place. */
+static void compare_unit(const bk_state *s, int r, int c, bk_unlike *u) {
+    const int mb = (r / 2) * s->mb_cols + c;
+    const uint8_t *now = s->small + (size_t)(r * 4) * s->hw + c * 8, *now_colour = s->small_colour + (size_t)(r * 2) * s->hw + c * 8;
+    const uint8_t *luma, *colour;
+    if (!past_pixels(s, r, c, s->motion_x[mb], s->motion_y[mb], &luma, &colour)) {
+        luma = s->small_past + (now - s->small);
+        colour = s->small_past_colour + (now_colour - s->small_colour);
+    }
+    measure_unit(now, now_colour, s->hw, luma, colour, s->hw, u);
 }
 
-/* The measure below, against the previous frame. */
-static int unexplained_by_past(const bk_state *s, const bk_place *b) {
-    int luma = patch_8(s->luma + (size_t)b->ly * s->ls + b->lx, s->ls, s->past_luma + (size_t)b->ly * s->pls + b->lx,
-                       s->past_luma + (size_t)(b->ly + b->dy) * s->pls + b->lx + b->dx, s->pls, BK_BLOCK);
-    int colour = patch_16(s->chroma + (size_t)b->cy * s->cs + b->cx, s->cs, s->past_chroma + (size_t)b->cy * s->pcs + b->cx,
-                          s->past_chroma + (size_t)(b->cy + b->cdy) * s->pcs + b->cx + b->cdx, s->pcs, BK_BLOCK / 2);
-    return luma + 2 * colour; /* luma over 64 pixels, colour over 32 per plane: in 64ths of a grey level */
+/* Have the memory bring eight macroblocks of the small pictures (a cache line across), now and before, before they are used. */
+static void ask_for_small(const bk_state *s, int mr, int mc) {
+    int x0, y0, y, dx, dy;
+    const uint8_t *past;
+    if (mc >= s->mb_cols)
+        return;
+    mb_origin(s, mr, mc, &x0, &y0);
+    scene_motion(s, 2 * mr, mc, &dx, &dy);
+    past = s->small_past + (size_t)clampi(y0 + dy, 0, s->hh - 8) * s->hw + x0 + dx;
+    for (y = 0; y < 8; y++) {
+        ask(s->small + (size_t)(y0 + y) * s->hw + x0);
+        ask(past + (size_t)y * s->hw);
+    }
+    for (y = 0; y < 4; y++) {
+        ask(s->small_colour + (size_t)(y0 / 2 + y) * s->hw + x0);
+        ask(s->small_past_colour + (size_t)(y0 / 2 + y) * s->hw + x0);
+    }
+}
+
+/* The blocks around the picture are the same as those next to them: of row r of a table (its numbers have 16 bits), the
+ * ones left and right of it, */
+static void repeat_sides(const bk_state *s, void *table, int plane, int r) {
+    uint16_t *row = (uint16_t *)table + block_at(s, plane, r, 0);
+    const int blocks = plane ? s->cols : s->blocks;
+    row[-1] = row[0];
+    row[blocks] = row[blocks - 1];
+}
+
+/* and once that is done for all rows, the rows above the first and below the last. */
+static void repeat_ends(const bk_state *s, void *table, int plane) {
+    uint16_t *numbers = (uint16_t *)table;
+    const size_t bytes = (size_t)((plane ? s->cols : s->blocks) + 2) * sizeof *numbers;
+    memcpy(numbers + block_at(s, plane, -1, -1), numbers + block_at(s, plane, 0, -1), bytes);
+    memcpy(numbers + block_at(s, plane, s->rows, -1), numbers + block_at(s, plane, s->rows - 1, -1), bytes);
+}
+
+/* How every unit of a row of macroblocks differs from the past, its content's motion followed. */
+static void match_row(bk_state *s, const bk_part *p, int mr) {
+    int mc, r, k;
+    for (mc = 0; mc < s->mb_cols; mc++) {
+        if (mc % 8 == 0)
+            ask_for_small(s, mr, mc + 8);
+        find_motion(s, p, mr, mc);
+    }
+    for (r = 2 * mr; r < mini(2 * mr + 2, s->rows); r++) {
+        for (mc = 0; mc < s->cols; mc++) {
+            const int luma = block_at(s, 0, r, 2 * mc), colour = block_at(s, 1, r, mc);
+            bk_unlike u;
+            compare_unit(s, r, mc, &u);
+            memcpy(s->apart[0] + luma, u.apart, 2 * sizeof(int16_t));
+            memcpy(s->rough[0] + luma, u.rough, 2 * sizeof(int16_t));
+            memcpy(s->level[0] + luma, u.level, 2 * sizeof(int16_t));
+            for (k = 1; k < 3; k++) {
+                s->apart[k][colour] = u.apart[1 + k];
+                s->rough[k][colour] = u.rough[1 + k];
+                s->level[k][colour] = u.level[1 + k];
+            }
+        }
+        for (k = 0; k < 3; k++) {
+            repeat_sides(s, s->apart[k], k, r);
+            repeat_sides(s, s->rough[k], k, r);
+            repeat_sides(s, s->level[k], k, r);
+        }
+    }
+}
+
+/* ---- the score ------------------------------------------------------------------------------ */
+
+#define BK_CERTAIN 32767 /* the highest score */
+
+/* The place in a table: 16 to every doubling, exact below 16. */
+static int level_of(int v) {
+    int e;
+    if (v < 16)
+        return v;
+    e = 31 - __builtin_clz((unsigned)v);
+    return mini((e - 3) * 16 + ((v >> (e - 4)) & 15), BK_LEVELS - 1);
+}
+
+/* The levels of eight numbers each, 0 or more, as bytes. */
+static void to_levels(const v8 *from, uint8_t (*to)[8], int count) {
+    int k = 0;
+#ifdef BK_NEON
+    /* The highest bit moved to the top, the four after it are the place within the doubling. (Below 16 v itself is
+     * higher than what comes out.) Three at a time, as every instruction needs the result of the one before. */
+    const int16x8_t base = vdupq_n_s16(176);
+    const uint8x8_t fifteen = vdup_n_u8(15), most = vdup_n_u8(BK_LEVELS - 1);
+#define BK_LEVELS_1(n) const int16x8_t v##n = from[k + n], z##n = vclzq_s16(v##n)
+#define BK_LEVELS_2(n) const uint16x8_t t##n = vshlq_u16(vreinterpretq_u16_s16(v##n), z##n)
+#define BK_LEVELS_3(n) int16x8_t p##n = vsubq_s16(base, vshlq_n_s16(z##n, 4))
+#define BK_LEVELS_4(n) p##n = vreinterpretq_s16_u16(vsraq_n_u16(vreinterpretq_u16_s16(p##n), t##n, 11))
+#define BK_LEVELS_5(n) const uint8x8_t b##n = vmin_u8(vqmovun_s16(v##n), fifteen), a##n = vqmovun_s16(p##n)
+#define BK_LEVELS_6(n) vst1_u8(to[k + n], vmin_u8(vmax_u8(a##n, b##n), most))
+#define BK_THREE(step) step(0); step(1); step(2)
+    for (; k + 3 <= count; k += 3) {
+        BK_THREE(BK_LEVELS_1);
+        BK_THREE(BK_LEVELS_2);
+        BK_THREE(BK_LEVELS_3);
+        BK_THREE(BK_LEVELS_4);
+        BK_THREE(BK_LEVELS_5);
+        BK_THREE(BK_LEVELS_6);
+    }
+    for (; k < count; k++) {
+        BK_LEVELS_1(0);
+        BK_LEVELS_2(0);
+        BK_LEVELS_3(0);
+        BK_LEVELS_4(0);
+        BK_LEVELS_5(0);
+        BK_LEVELS_6(0);
+    }
+#else
+    int i;
+    for (; k < count; k++)
+        for (i = 0; i < 8; i++)
+            to[k][i] = (uint8_t)level_of(from[k][i]);
+#endif
+}
+
+/*
+ * A quick score of eight blocks: every piece of evidence adds slope * x + bend * x * x / 64, where x is its level counted
+ * from the middle. The weights are scaled so that the sum fits 16 bits (tools/train checks it); `unit` turns it into
+ * 1 / BK_QUICK_ONE.
+ */
+static v8 quick_sum(v8 sum, const int8_t *slope, const int8_t *bend, const uint8_t (*levels)[8], int count) {
+    int k;
+#ifdef BK_NEON
+    /* two at a time, each into a sum of its own: they would wait for each other */
+    const uint8x8_t middle = vdup_n_u8(BK_LEVELS / 2);
+    int16x8_t sum2 = vdupq_n_s16(0);
+    for (k = 0; k + 2 <= count; k += 2) {
+        const int8x8_t x = vreinterpret_s8_u8(vsub_u8(vld1_u8(levels[k]), middle));
+        const int8x8_t x2 = vreinterpret_s8_u8(vsub_u8(vld1_u8(levels[k + 1]), middle));
+        const int16x8_t square = vmull_s8(x, x), square2 = vmull_s8(x2, x2);
+        sum = vmlal_s8(sum, x, vld1_dup_s8(slope + k));
+        sum2 = vmlal_s8(sum2, x2, vld1_dup_s8(slope + k + 1));
+        sum = vmlal_s8(sum, vshrn_n_s16(square, 6), vld1_dup_s8(bend + k));
+        sum2 = vmlal_s8(sum2, vshrn_n_s16(square2, 6), vld1_dup_s8(bend + k + 1));
+    }
+    if (k < count) {
+        const int8x8_t x = vreinterpret_s8_u8(vsub_u8(vld1_u8(levels[k]), middle));
+        sum = vmlal_s8(sum, x, vld1_dup_s8(slope + k));
+        sum = vmlal_s8(sum, vshrn_n_s16(vmull_s8(x, x), 6), vld1_dup_s8(bend + k));
+    }
+    sum = vaddq_s16(sum, sum2);
+    return sum;
+#else
+    int16_t to[8];
+    int i;
+    v_store(to, sum);
+    for (k = 0; k < count; k++)
+        for (i = 0; i < 8; i++) {
+            const int x = levels[k][i] - BK_LEVELS / 2;
+            to[i] = (int16_t)(to[i] + slope[k] * x + bend[k] * (x * x >> 6));
+        }
+    return v_load(to);
+#endif
+}
+static v8 quick_score(const bk_quick *w, const uint8_t (*levels)[8], int count) {
+    return v_part(quick_sum(v_all(w->offset), w->slope, w->bend, levels, count), v_all(w->unit));
+}
+/* The same out of what the filter had and of the surroundings. */
+static v8 wide_score(const bk_quick *w, const uint8_t (*levels)[8], const uint8_t (*around)[8]) {
+    const v8 sum = quick_sum(v_all(w->offset), w->slope, w->bend, levels, BK_IN_FILTER);
+    return v_part(quick_sum(sum, w->slope + BK_IN_FILTER, w->bend + BK_IN_FILTER, around, BK_ALL - BK_OWN), v_all(w->unit));
+}
+
+/*
+ * The judge: a small network of three layers, in whole numbers. Every input is a level, counted from the middle;
+ * each neuron adds up its inputs times its weights and passes on what is above 0. The weights are scaled so that
+ * nothing can overflow (tools/train checks it): in the first layer not within BK_NET_GROUP inputs in 16 bits.
+ */
+static int judge(const bk_net *n, const int8_t *in) {
+#ifdef BK_NEON
+    int32x4_t sum[BK_NET_1 / 4], two[BK_NET_2 / 4], last;
+    int16x4_t one[BK_NET_1 / 4];
+    int32x2_t pair;
+    int i, k, from;
+    for (k = 0; k < BK_NET_1 / 4; k++)
+        sum[k] = vld1q_s32(n->bias1 + 4 * k);
+    for (from = 0; from < n->inputs; from += BK_NET_GROUP) {
+        const int to = mini(from + BK_NET_GROUP, n->inputs);
+        int16x8_t part[BK_NET_1 / 8];
+        for (k = 0; k < BK_NET_1 / 8; k++)
+            part[k] = vdupq_n_s16(0);
+        for (i = from; i < to; i++) {
+            const int8x8_t x = vld1_dup_s8(in + i);
+            for (k = 0; k < BK_NET_1 / 8; k++)
+                part[k] = vmlal_s8(part[k], x, vld1_s8(n->weight1[i] + 8 * k));
+        }
+        for (k = 0; k < BK_NET_1 / 8; k++) {
+            sum[2 * k] = vaddw_s16(sum[2 * k], vget_low_s16(part[k]));
+            sum[2 * k + 1] = vaddw_s16(sum[2 * k + 1], vget_high_s16(part[k]));
+        }
+    }
+    for (k = 0; k < BK_NET_1 / 4; k++) /* (as many as fit in 16 bits are above BK_NET_TOP already) */
+        one[k] = vmin_s16(vmax_s16(vqshrn_n_s32(sum[k], BK_NET_SHIFT_1), vdup_n_s16(0)), vdup_n_s16(BK_NET_TOP));
+    for (k = 0; k < BK_NET_2 / 4; k++)
+        two[k] = vld1q_s32(n->bias2 + 4 * k);
+    for (i = 0; i < BK_NET_1; i++) {
+        const int16x4_t x = vld1_dup_s16((const int16_t *)(const void *)one + i);
+        for (k = 0; k < BK_NET_2 / 4; k++)
+            two[k] = vmlal_s16(two[k], x, vld1_s16(n->weight2[i] + 4 * k));
+    }
+    last = vdupq_n_s32(0);
+    for (k = 0; k < BK_NET_2 / 4; k++) {
+        const int16x4_t x = vmin_s16(vmax_s16(vqshrn_n_s32(two[k], BK_NET_SHIFT), vdup_n_s16(0)), vdup_n_s16(BK_NET_TOP));
+        last = vmlal_s16(last, x, vld1_s16(n->weight3 + 4 * k));
+    }
+    pair = vadd_s32(vget_low_s32(last), vget_high_s32(last));
+    i = (vget_lane_s32(vpadd_s32(pair, pair), 0) + n->bias3) >> BK_NET_SHIFT;
+    return clampi(i, -BK_CERTAIN, BK_CERTAIN);
+#else
+    int16_t one[BK_NET_1], two[BK_NET_2];
+    int32_t sum;
+    int i, k;
+    for (k = 0; k < BK_NET_1; k++) {
+        sum = n->bias1[k];
+        for (i = 0; i < n->inputs; i++)
+            sum += in[i] * n->weight1[i][k];
+        one[k] = (int16_t)clampi(sum >> BK_NET_SHIFT_1, 0, BK_NET_TOP);
+    }
+    for (k = 0; k < BK_NET_2; k++) {
+        sum = n->bias2[k];
+        for (i = 0; i < BK_NET_1; i++)
+            sum += one[i] * n->weight2[i][k];
+        two[k] = (int16_t)clampi(sum >> BK_NET_SHIFT, 0, BK_NET_TOP);
+    }
+    sum = n->bias3;
+    for (i = 0; i < BK_NET_2; i++)
+        sum += two[i] * n->weight3[i];
+    return clampi(sum >> BK_NET_SHIFT, -BK_CERTAIN, BK_CERTAIN);
+#endif
 }
 
 /* Take so much work out of what the part may still do; 0 if there is not that much left. */
@@ -1003,399 +1519,987 @@ static int spend(bk_part *p, int work) {
     return 1;
 }
 
-/*
- * The no-past measure of one block, worked out when first asked for: the mean difference
- * (luma plus both colour planes) to the best explanation the past offers. The previous frame
- * or the frame before it (as received) may explain a block, whichever does it better. But a
- * block that was just flagged cannot vouch for this one: damage can repeat.
- *
- * Most blocks asked about are not broken, and move like what is around them; most of the others
- * are garbage, which came from nowhere. A quick look at the motion settles both. Only for what
- * lies between is the macroblock's motion searched.
- *
- * Returns 0 if the work limit does not allow it.
- */
-static int measure_unexplained(bk_state *s, bk_part *p, int r, int c) {
-    const int i = r * s->cols + c, mb = (r / 2) * s->mb_cols + c / 2;
-    int value;
-    bk_place b;
+/* ---- repair --------------------------------------------------------------------------------- */
 
-    if (s->measured[i] == BK_MEASURED)
-        return 1;
-    s->measured[i] = BK_SKIPPED; /* until it is known */
-    if (!motion_known(s, mb)) {
-        if (!looked_at(s, mb)) {
-            if (!spend(p, BK_WORK_LOOK))
-                return 0;
-            look_coarse(s, p, r / 2, c / 2);
-        }
-        if (!spend(p, BK_WORK_COMPARE))
-            return 0;
-        BK_COUNT(8);
-        place_block(&b, r, c, 2 * s->coarse_x[mb], 2 * s->coarse_y[mb]);
-        value = unexplained_by_past(s, &b);
-        if (value <= BK_CALM_UNEXPLAINED || (value > BK_GARBAGE_UNEXPLAINED && s->border_step[i] > BK_GARBAGE_BORDER_STEP)) {
-            s->unexplained[i] = value;
-            s->measured[i] = BK_MEASURED;
-            return 1;
-        }
-        if (!spend(p, BK_WORK_MOTION))
-            return 0;
-        find_motion(s, p, r / 2, c / 2);
-    }
-    if (!spend(p, BK_WORK_COMPARE))
-        return 0;
-    BK_COUNT(5);
-    place_block(&b, r, c, s->motion_x[mb], s->motion_y[mb]);
-    value = unexplained_by_past(s, &b);
-    /* At or below the calm floor the answer is already "has a past". */
-    if (!s->age[i] && value > BK_CALM_UNEXPLAINED && differed_before(s, &b))
-        value = mini(value, unexplained_before(s, &b));
-    s->unexplained[i] = value;
-    s->measured[i] = BK_MEASURED;
-    return 1;
-}
-
-/* ---- the verdict --------------------------------------------------------------------------- */
-
-static int mirrored(int i, int n) { return i < 0 ? -i - 1 : (i >= n ? 2 * n - i - 1 : i); }
-
-/*
- * Is the calm level of the border steps around a block below `level`? The calm level is the lower
- * quartile over a square of BK_NEIGHBOURHOOD x BK_NEIGHBOURHOOD blocks (edges mirrored), so this
- * only takes counting how many of them lie below `level`.
- */
-static int steps_calmer_than(const bk_state *s, int r, int c, int level) {
-    const int size = BK_NEIGHBOURHOOD, reach = size / 2, needed = size * size / 4 + 1;
-    int below = 0, dr, dc;
-    if (r >= reach && r < s->rows - reach && c >= reach && c < s->cols - reach) { /* the usual case: no edge nearby */
-#ifdef BK_NEON
-        uint16x8_t limit = vdupq_n_u16((uint16_t)level), count = vdupq_n_u16(0);
-        _Static_assert(BK_NEIGHBOURHOOD == 9, "a row is one vector of eight and one more");
-        for (dr = -reach; dr <= reach; dr++) {
-            const uint16_t *line = s->border_step + (r + dr) * s->cols + c - reach;
-            count = vsubq_u16(count, vcltq_u16(vld1q_u16(line), limit)); /* a match is all ones: minus one */
-            below += line[8] < level;
-        }
-        below += sum_lanes(count);
-#else
-        for (dr = -reach; dr <= reach; dr++) {
-            const uint16_t *line = s->border_step + (r + dr) * s->cols + c - reach;
-            for (dc = 0; dc < size; dc++)
-                below += line[dc] < level;
-        }
-#endif
-        return below >= needed;
-    }
-    for (dr = -reach; dr <= reach; dr++) {
-        const uint16_t *line = s->border_step + mirrored(r + dr, s->rows) * s->cols;
-        for (dc = -reach; dc <= reach; dc++)
-            below += line[mirrored(c + dc, s->cols)] < level;
-    }
-    return below >= needed;
-}
-
-/*
- * Where the surroundings are calm, a fainter broken block stands out, so the thresholds drop:
- * to a multiple of the calm level, between a floor and the normal value. Most blocks are below
- * the floor or above the normal value, and need no look at their surroundings at all.
- */
-static int no_neighbours(const bk_state *s, int r, int c) {
-    int step = s->border_step[r * s->cols + c];
-    if (step <= BK_CALM_BORDER_STEP)
-        return 0;
-    BK_COUNT(1);
-    if (step > BK_MIN_BORDER_STEP) {
-        BK_COUNT(2);
-        return 1;
-    }
-    BK_COUNT(3);
-    /* calm level * BK_BORDER_STEP_OVER_CALM < step: the calm level is below step / 6, rounded up */
-    return steps_calmer_than(s, r, c, (step + BK_BORDER_STEP_OVER_CALM - 1) / BK_BORDER_STEP_OVER_CALM);
-}
-
-/*
- * Is the calm level of the residuals around macroblock (mr, mc) below `level`? Over 5 x 5 of them,
- * the lower quartile again. Those known in this frame are asked first; of the others, only as many
- * are looked at as it takes to know. (A quick look leaves as much as a search or more, seldom
- * more by enough to matter.) 1: yes, 0: no, -1: the work limit does not allow to know.
- */
-static int residuals_calmer_than(bk_state *s, bk_part *p, int mr, int mc, int level) {
-    enum { REACH = BK_NEIGHBOURHOOD / 4,
-           SIZE = 2 * REACH + 1,
-           NEEDED = SIZE * SIZE / 4 + 1 };
-    int below = 0, open = 0, dr, dc;
-    uint8_t known[SIZE][SIZE];
-    for (dr = 0; dr < SIZE; dr++)
-        for (dc = 0; dc < SIZE; dc++) {
-            int mb = mirrored(mr + dr - REACH, s->mb_rows) * s->mb_cols + mirrored(mc + dc - REACH, s->mb_cols);
-            known[dr][dc] = (uint8_t)looked_at(s, mb);
-            if (known[dr][dc])
-                below += s->residual[mb] < level;
-            else
-                open++;
-        }
-    for (dr = 0; dr < SIZE; dr++)
-        for (dc = 0; dc < SIZE; dc++) {
-            int r = mirrored(mr + dr - REACH, s->mb_rows), c = mirrored(mc + dc - REACH, s->mb_cols), mb = r * s->mb_cols + c;
-            if (below >= NEEDED || below + open < NEEDED) /* whatever the others say */
-                return below >= NEEDED;
-            if (known[dr][dc])
-                continue;
-            if (!looked_at(s, mb)) { /* (at the picture's edge the same one may come up twice) */
-                if (!spend(p, BK_WORK_LOOK))
-                    return -1;
-                look_coarse(s, p, r, c);
-            }
-            below += s->residual[mb] < level;
-            open--;
-        }
-    return below >= NEEDED;
-}
-
-/* 1: no past. 0: it has one. -1: not known, the work limit was reached. The calm level here
- * comes from how well the macroblocks around are explained by the previous frame. */
-static int no_past(bk_state *s, bk_part *p, int r, int c) {
-    int i = r * s->cols + c, answer, unexplained;
-    if (!measure_unexplained(s, p, r, c))
-        return -1;
-    unexplained = s->unexplained[i];
-    if (unexplained <= BK_CALM_UNEXPLAINED)
-        answer = 0;
-    else if (unexplained > BK_MIN_UNEXPLAINED)
-        answer = 1;
-    else /* residual * 15 / 2 < unexplained, both over 64 pixels: residual below 2 * unexplained / 15, rounded up */
-        answer = residuals_calmer_than(s, p, r / 2, c / 2,
-                                       (2 * unexplained + BK_UNEXPLAINED_OVER_RESIDUAL_X2 - 1) / BK_UNEXPLAINED_OVER_RESIDUAL_X2);
-    if (answer == 0)
-        s->distrust[i] = 0; /* seen clean: it may be held again if it breaks */
-    else if (answer < 0)
-        s->measured[i] = BK_SKIPPED;
-    return answer;
-}
-
-/*
- * The work goes band by band down the frame, so that each piece of the picture is read from
- * memory once and worked on while it is still in the cache:
- *
- *   band r      is read: its border steps (all but the bottom ones) and its half-size picture;
- *               meanwhile the previous frame's band r - 1 (luma and colour, measured next) and
- *               its half-size band r + 1 are asked into the cache.
- *   band r - 1  now has its bottom borders: its border steps are complete. Every block of it
- *               with a step that counts whatever its surroundings are is compared with the
- *               previous frame (the no-past measure), following the motion of its macroblock.
- *   band r - 5  is judged and repaired: the calm levels look four block rows down, which are
- *               complete by now; its pixels are still in the processor's second-level cache.
- *
- * Working out the no-past measure is most of the cost, and most blocks cannot be flagged
- * whatever it says: a block needs either a border step of its own, or two flagged neighbours.
- * So it is only worked out for blocks with a step of their own, and later, for the neighbours of
- * flagged blocks, only where needed. (A faint step that counts only in calm surroundings has to
- * wait for the verdict, which knows them.) The same goes for the motion: a macroblock's is only
- * searched for when one of its blocks is measured and a guess does not explain it. In a picture
- * that moves smoothly that is a fraction of them; a macroblock whose neighbours were not searched
- * uses their motion of the last few frames as a guess.
- *
- * A block under distrust (let go after being held too long, or never measured because the work
- * limit was reached) is not flagged until it has been seen clean, or nothing suggests damage
- * there any more. Otherwise a long breakup would be frozen again the moment it was let go.
- */
-
-/* The no-past measure of every block of band r whose step counts whatever is around it. */
-static void measure_band(bk_state *s, bk_part *p, int r) {
-    const uint16_t *step = s->border_step + r * s->cols;
-    int c;
-    for (c = 0; c < s->cols; c++)
-        if (step[c] > BK_MIN_BORDER_STEP) {
-            if (p->work_left <= 0)
-                return; /* the verdict asks again for those it needs, and is refused */
-            measure_unexplained(s, p, r, c);
-        }
-}
-
-/* ---- repair -------------------------------------------------------------------------------- */
-
+/* (Of a fixed size the compiler copies without a call; two that overlap make up any width from 8 to 32.) */
 static void copy_rows(uint8_t *dst, int dst_stride, const uint8_t *src, int src_stride, int width, int height) {
     int y;
-    for (y = 0; y < height; y++)
-        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride, (size_t)width);
+    for (y = 0; y < height; y++, dst += dst_stride, src += src_stride)
+        if (width == 4)
+            memcpy(dst, src, 4);
+        else if (width >= 16) {
+            memcpy(dst, src, 16);
+            memcpy(dst + width - 16, src + width - 16, 16);
+        } else {
+            memcpy(dst, src, 8);
+            memcpy(dst + width - 8, src + width - 8, 8);
+        }
+}
+
+/* Where a unit lies in the picture shown, luma pixels: all it touches, so that no seam of it stays. */
+void bk_unit_area(const bk_state *s, int row, int col, int *x, int *y, int *width, int *height) {
+    int x0 = shown(col * 16, s->across), y0 = shown(row * 8, s->down);
+    int x1 = shown(col * 16 + 16, s->across), y1 = shown(row * 8 + 8, s->down);
+    if (s->across == BK_4_FOR_3 && (col + 1) % 3)
+        x1++; /* it ends inside a pixel */
+    if (s->down == BK_4_FOR_3 && (row + 1) % 3)
+        y1++;
+    x0 &= ~1; /* whole colour pairs, and rows of them */
+    y0 &= ~1;
+    *x = x0;
+    *y = y0;
+    *width = mini((x1 + 1) & ~1, s->width) - x0;
+    *height = mini((y1 + 1) & ~1, s->height) - y0;
 }
 
 /*
- * A flagged block: keep what was received (the next frame may ask for it), then put back the
- * previous frame's content. A block held too long is let go instead: a picture that looks
- * healthy but no longer updates is worse than one that looks broken. It stays flagged until
- * the frame is done, since the search for runs counts it.
+ * What is healthy in and around a macroblock with broken units: a window of three by four units with it (moved inwards at
+ * the ends of the picture and of the part), and a mask over its small luma pixels. The blocks of a unit break independently of each
+ * other, so there is nearly always something to go by.
  */
-static void repair_block(bk_state *s, bk_part *p, int r, int c) {
-    int i = r * s->cols + c;
-    int lx = c * BK_BLOCK, ly = r * BK_BLOCK, cx = c * BK_BLOCK, cy = r * (BK_BLOCK / 2); /* colour: 4 pairs = 8 bytes */
-    uint8_t *luma = s->luma + (size_t)ly * s->ls + lx, *chroma = s->chroma + (size_t)cy * s->cs + cx;
-    if (s->age[i] >= s->max_hold) {
-        p->let_go[p->let_go_count++] = i;
+#define BK_AROUND (3 * 8) /* small pixels across */
+#define BK_BANDS  4
+#define BK_ENOUGH 3       /* healthy blocks, to tell a motion from */
+#define BK_EVERY 4        /* rows that far apart are enough to tell */
+#define BK_MISFIT (400 / BK_EVERY) /* what one block may count at most: it may move by itself, or be broken after all */
+#define BK_NEARER 1       /* a pixel further away must fit better by so much */
+typedef struct {
+    int x, y, bands, healthy;
+    uint8_t mask[BK_BANDS][BK_AROUND];
+} bk_healthy;
+
+static void healthy_around(const bk_state *s, const bk_part *p, int mr, int mc, bk_healthy *h) {
+    const int c0 = clampi(mc - 1, 0, s->cols - 3), r0 = maxi(mini(2 * mr - 1, p->hi - BK_BANDS), p->lo);
+    int i, k;
+    h->x = 8 * c0;
+    h->y = 4 * r0;
+    h->bands = mini(BK_BANDS, p->hi - r0);
+    h->healthy = 0;
+#ifdef BK_NEON
+    {
+        static const uint8_t which[3][8] = {{0, 0, 0, 0, 1, 1, 1, 1}, {2, 2, 2, 2, 3, 3, 3, 3}, {4, 4, 4, 4, 5, 5, 5, 5}};
+        const int16_t *score = s->score[0] + block_at(s, 0, r0, 2 * c0);
+        uint8x8_t count = vdup_n_u8(0);
+        for (k = 0; k < h->bands; k++, score += s->pitch[0]) {
+            const uint16x8_t six = vcombine_u16(vcle_s16(vld1_s16(score), vdup_n_s16(0)), vcle_s16(vreinterpret_s16_s32(vld1_lane_s32((const int32_t *)(const void *)(score + 4), vdup_n_s32(0x00010001), 0)), vdup_n_s16(0)));
+            const uint8x8_t healthy = vmovn_u16(six); /* 255 for each healthy block; the last two are not there */
+            for (i = 0; i < 3; i++)
+                vst1_u8(h->mask[k] + 8 * i, vtbl1_u8(healthy, vld1_u8(which[i])));
+            count = vsub_u8(count, healthy);
+        }
+        count = vpadd_u8(count, count);
+        count = vpadd_u8(count, count);
+        h->healthy = vget_lane_u8(vpadd_u8(count, count), 0);
         return;
     }
-    /* A search from now on would find the past in the past. With an odd number of block rows (1080p
-     * has 135) the last macroblock row is moved up a band and covers this one too. */
-    keep_motion(s, p, r / 2, c / 2);
-    if ((s->rows & 1) && r == s->rows - 2)
-        keep_motion(s, p, s->mb_rows - 1, c / 2);
-    copy_rows(s->keep_luma + (size_t)ly * s->width + lx, s->width, luma, s->ls, BK_BLOCK, BK_BLOCK);
-    copy_rows(s->keep_chroma + (size_t)cy * s->width + cx, s->width, chroma, s->cs, BK_BLOCK, BK_BLOCK / 2);
-    copy_rows(luma, s->ls, s->past_luma + (size_t)ly * s->pls + lx, s->pls, BK_BLOCK, BK_BLOCK);
-    copy_rows(chroma, s->cs, s->past_chroma + (size_t)cy * s->pcs + cx, s->pcs, BK_BLOCK, BK_BLOCK / 2);
-    copy_rows(s->half + (size_t)(r * 4) * s->hw + c * 4, s->hw, s->half_past + (size_t)(r * 4) * s->hw + c * 4, s->hw, 4, 4);
+#endif
+    for (k = 0; k < h->bands; k++)
+        for (i = 0; i < 6; i++) {
+            const int healthy = s->score[0][block_at(s, 0, r0 + k, 2 * c0 + i)] <= 0;
+            const uint32_t four = healthy ? 0xffffffffu : 0;
+            memcpy(h->mask[k] + 4 * i, &four, 4);
+            h->healthy += healthy;
+        }
 }
 
-/* ---- the whole frame's verdict ------------------------------------------------------------- */
-
-static void flag(bk_state *s, bk_part *p, int r, int c) {
-    int i = r * s->cols + c;
-    if (!spend(p, BK_WORK_REPAIR)) {
-        s->measured[i] = BK_SKIPPED; /* shown as received, like one that could not be judged */
-        return;
+/* How badly the past, moved by (dx, dy), fits what is healthy there. -1 if most of it would come from outside the picture,
+ * or if it is `most` or worse. */
+static int misfit(const bk_state *s, const bk_healthy *h, int dx, int dy, int most) {
+    const uint8_t *now = s->small + (size_t)h->y * s->hw + h->x;
+    const int inside = h->x + dx >= 0 && h->x + dx + BK_AROUND <= s->hw && h->y + dy >= 0 && h->y + dy + 4 * h->bands <= s->hh;
+    int sum = 0, seen = 0, k, i, x, y;
+#ifdef BK_NEON
+    if (inside) {
+        uint32x2_t sums = vdup_n_u32(0);
+        const uint8_t *past = s->small_past + (size_t)(h->y + dy) * s->hw + h->x + dx;
+        for (k = 0; k < h->bands; k++) {
+            uint16x4_t all;
+            const uint8x8x3_t mask = {{vld1_u8(h->mask[k]), vld1_u8(h->mask[k] + 8), vld1_u8(h->mask[k] + 16)}};
+            uint16x4_t a = vdup_n_u16(0), b = a, c = a;
+            for (y = 0; y < 4; y += BK_EVERY, now += BK_EVERY * s->hw, past += BK_EVERY * s->hw) {
+                a = vpadal_u8(a, vand_u8(vabd_u8(vld1_u8(now), vld1_u8(past)), mask.val[0]));
+                b = vpadal_u8(b, vand_u8(vabd_u8(vld1_u8(now + 8), vld1_u8(past + 8)), mask.val[1]));
+                c = vpadal_u8(c, vand_u8(vabd_u8(vld1_u8(now + 16), vld1_u8(past + 16)), mask.val[2]));
+            }
+            all = vadd_u16(vmin_u16(vpadd_u16(a, b), vdup_n_u16(BK_MISFIT)), vmin_u16(vpadd_u16(c, vdup_n_u16(0)), vdup_n_u16(BK_MISFIT)));
+            sums = vpadal_u16(sums, all);
+        }
+        sum = (int)vget_lane_u32(vpadd_u32(sums, sums), 0);
+        return sum < most ? sum : -1;
     }
-    s->broken[i] = 1;
-    p->flagged[p->flagged_count++] = i;
-    repair_block(s, p, r, c);
+#endif
+    for (k = 0; k < h->bands; k++)
+        for (i = 0; i < 6; i++) {
+            const int x0 = h->x + 4 * i, y0 = h->y + 4 * k;
+            int one = 0;
+            if (!h->mask[k][4 * i] || x0 + dx < 0 || x0 + dx + 4 > s->hw || y0 + dy < 0 || y0 + dy + 4 > s->hh)
+                continue;
+            for (y = y0; y < y0 + 4; y += BK_EVERY)
+                for (x = x0; x < x0 + 4; x++)
+                    one += absdiff(s->small[(size_t)y * s->hw + x], s->small_past[(size_t)(y + dy) * s->hw + x + dx]);
+            sum += mini(one, BK_MISFIT);
+            seen++;
+        }
+    (void)now;
+    if (!inside)
+        sum = 2 * seen < h->healthy ? INT32_MAX : sum * h->healthy / maxi(seen, 1);
+    return sum < most ? sum : -1;
 }
 
-static void judge_band(bk_state *s, bk_part *p, int r) {
-    const uint16_t *step = s->border_step + r * s->cols;
-    int c;
-    for (c = 0; c < s->cols; c++) {
-        int i = r * s->cols + c;
-        if (step[c] <= BK_CALM_BORDER_STEP) /* the usual case */
-            continue;
-        /* (one under distrust is asked about even if its surroundings excuse the step: it may be clean) */
-        if ((s->distrust[i] || no_neighbours(s, r, c)) && (BK_COUNT(4), no_past(s, p, r, c) == 1) && !s->distrust[i])
-            flag(s, p, r, c);
+#define BK_TRUST 4 /* times good_enough: up to there a macroblock's motion explains it, and it has a vote on the others' */
+#define BK_VOTES 2 /* so many must have one */
+
+/* The middle one of n small numbers; the mean of the two in the middle if n is even. They are put in order. */
+static int middle_of(int8_t *v, int n) {
+    int i, k;
+    for (i = 1; i < n; i++) {
+        const int8_t one = v[i];
+        for (k = i; k > 0 && v[k - 1] > one; k--)
+            v[k] = v[k - 1];
+        v[k] = one;
     }
+    return n & 1 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) >> 1;
 }
 
-/* Damage comes in runs: inside one, garbage hides the step to its garbage neighbours. So a
- * block with no past that touches two flagged blocks is flagged as well. Only neighbours of
- * blocks flagged in the round before can newly qualify. */
-static void find_runs(bk_state *s) {
-    bk_part *p = &s->whole;
-    int k, pass, from = 0, until, found, i;
-    if (p->flagged_count)
-        memset(s->seen, 0, (size_t)s->rows * s->cols);
-    for (pass = 0; pass < BK_RUN_PASSES && from < p->flagged_count; pass++) {
-        until = p->flagged_count;
-        found = 0;
-        for (k = from; k < until; k++) {
-            static const int dr[4] = {-1, 1, 0, 0}, dc[4] = {0, 0, -1, 1};
-            int r = p->flagged[k] / s->cols, c = p->flagged[k] % s->cols, side;
-            for (side = 0; side < 4; side++) {
-                int nr = r + dr[side], nc = c + dc[side], touching;
-                if (nr < 0 || nr >= s->rows || nc < 0 || nc >= s->cols)
-                    continue;
-                i = nr * s->cols + nc;
-                if (s->broken[i] || s->seen[i] == pass + 1)
-                    continue;
-                s->seen[i] = (uint8_t)(pass + 1);
-                touching = (nr > 0 && s->broken[i - s->cols]) + (nr < s->rows - 1 && s->broken[i + s->cols]) +
-                           (nc > 0 && s->broken[i - 1]) + (nc < s->cols - 1 && s->broken[i + 1]);
-                if (touching >= 2 && (BK_COUNT(10), no_past(s, p, nr, nc) == 1) && !s->distrust[i])
-                    s->frontier[found++] = i;
+/* What most of the macroblocks around that are well explained agree on. Nothing if there are too few. */
+static void common_motion(const bk_state *s, int mr, int mc, int *mx, int *my) {
+    const int y1 = mini(mr + 2, s->mb_rows), x1 = mini(mc + 2, s->mb_cols);
+    int8_t x[9], y[9];
+    int r, c, n = 0;
+    for (r = maxi(mr - 1, 0); r < y1; r++)
+        for (c = maxi(mc - 1, 0); c < x1; c++) {
+            const int i = r * s->mb_cols + c;
+            if (s->residual[i] <= BK_TRUST * s->good_enough) {
+                x[n] = s->motion_x[i];
+                y[n++] = s->motion_y[i];
             }
         }
-        for (k = 0; k < found; k++) /* they count from the next round on */
-            flag(s, p, s->frontier[k] / s->cols, s->frontier[k] % s->cols);
-        from = until;
-    }
+    if (n < BK_VOTES)
+        return;
+    *mx = middle_of(x, n);
+    *my = middle_of(y, n);
 }
-
-/* Which blocks may not be held for now: those let go, and those that could not be judged. */
-static void update_distrust(bk_state *s) {
-    const int n = s->rows * s->cols;
-    int i, k;
-    if (s->any_distrust || s->limited) {
-        s->any_distrust = 0;
-        for (i = 0; i < n; i++) {
-            if (s->measured[i] == BK_SKIPPED)
-                s->distrust[i] = 1; /* unknown, shown as received */
-            else if (s->measured[i] == BK_NOT_MEASURED || s->unexplained[i] <= BK_CALM_UNEXPLAINED)
-                s->distrust[i] = 0; /* nothing pointed at it in this frame, or it was seen clean */
-            s->any_distrust |= s->distrust[i];
-        }
-    }
-    for (k = 0; k < s->let_go_count; k++) {
-        s->distrust[s->let_go[k]] = 1;
-        s->any_distrust = 1;
-    }
-}
-
-/* Take the blocks let go off the list of flagged ones, and count for how many frames each block
- * has been held without a break. */
-static void update_ages(bk_state *s) {
-    int k, kept = 0;
-    for (k = 0; k < s->let_go_count; k++)
-        s->broken[s->let_go[k]] = 0;
-    s->let_go_count = 0;
-    for (k = 0; k < s->flagged_count; k++)
-        if (s->broken[s->flagged[k]])
-            s->flagged[kept++] = s->flagged[k];
-    s->flagged_count = kept;
-    for (k = 0; k < s->flagged_before_count; k++)
-        if (!s->broken[s->flagged_before[k]])
-            s->age[s->flagged_before[k]] = 0;
-    for (k = 0; k < s->flagged_count; k++)
-        s->age[s->flagged[k]]++;
-}
-
-static void swap_pictures(uint8_t **a, uint8_t **b) {
-    uint8_t *was = *a;
-    *a = *b;
-    *b = was;
-}
-
-/* After the whole frame. Returns how many blocks were flagged and not let go. */
-static int finish(bk_state *s) {
-    int32_t *list = s->flagged_before;
-
-    s->flagged_count = s->whole.flagged_count;
-    s->let_go_count = s->whole.let_go_count;
-    s->work = s->part[0].work + s->part[1].work + s->whole.work;
-    s->limited = s->part[0].limited | s->part[1].limited | s->whole.limited;
-    update_distrust(s);
-    update_ages(s);
-    s->flagged_before = s->flagged;
-    s->flagged_before_count = s->flagged_count;
-    s->flagged = list;
-    s->flagged_count = 0;
-    swap_pictures(&s->raw_luma, &s->keep_luma); /* what was received in the blocks held now */
-    swap_pictures(&s->raw_chroma, &s->keep_chroma);
-#ifdef BK_STATS
-    bk_stat[11] += s->flagged_before_count;
-#endif
-    return s->flagged_before_count;
-}
-
-/* ---- the parts ----------------------------------------------------------------------------- */
 
 /*
- * One part, band by band: read band r; complete, find the motion of and measure band r - 1;
- * judge band r - BK_JUDGE_LAG (its calm levels look four block rows down).
+ * In flight the content has moved on since the previous frame. How far, the healthy blocks around tell: whichever fits them
+ * best of the scene's motion, that common to the macroblocks here, and the macroblock's own (the search may have found it by
+ * its healthy blocks). With too few of them it is the scene's.
  */
-static void run_part(bk_state *s, bk_part *p) {
-    int r;
-    if (p->lo > 0 && p->lo < p->hi) /* (the top part's first band was asked for before the scene's motion) */
-        prefetch_past(s, p->lo);
-    for (r = p->lo; r < p->hi + BK_JUDGE_LAG; r++) {
-        int b = r - 1, v = r - BK_JUDGE_LAG;
-        if (r < p->hi) {
-            BK_PART_TIMED(p, 1, "read", read_band(s, p, r, r > 0));
+static void find_source(bk_state *s, const bk_part *p, int mr, int mc) {
+    const int mb = mr * s->mb_cols + mc;
+    bk_healthy around;
+    int x[3], y[3], k, best;
+    scene_motion(s, 2 * mr, mc, &x[0], &y[0]);
+    s->source_x[mb] = BK_WITH_SCENE;
+    s->source_frame[mb] = s->frame;
+    if (s->scene_still)
+        return;
+    healthy_around(s, p, mr, mc, &around);
+    if (around.healthy < BK_ENOUGH)
+        return;
+    best = misfit(s, &around, x[0], y[0], INT32_MAX);
+    if (best >= 0 && best * 8 * BK_EVERY <= around.healthy * s->good_enough)
+        return;
+    if (best < 0)
+        best = BK_MISFIT * BK_BANDS * 6; /* it came from outside the picture: anything is better */
+    best += BK_NEARER * (abs(x[0]) + abs(y[0]));
+    x[1] = s->motion_x[mb];
+    y[1] = s->motion_y[mb];
+    for (k = 1; k < 3; k++) {
+        int away, cost;
+        if (k == 2) {
+            x[2] = x[1];
+            y[2] = y[1];
+            common_motion(s, mr, mc, &x[2], &y[2]);
         }
-        /* the last band of the top part needs the bottom part's first top border: it is done with the seam */
-        if (b >= p->lo && b < p->hi - (p->hi < s->rows)) {
-            BK_PART_TIMED(p, 3, "steps", band_steps(s, b));
-            BK_PART_TIMED(p, 4, "measure", measure_band(s, p, b));
-        }
-        if (v >= p->judge_lo && v < p->judge_hi)
-            BK_PART_TIMED(p, 5, "judge", judge_band(s, p, v));
+        if ((x[k] == x[0] && y[k] == y[0]) || (k == 2 && x[2] == x[1] && y[2] == y[1]))
+            continue;
+        away = BK_NEARER * (abs(x[k]) + abs(y[k]));
+        cost = misfit(s, &around, x[k], y[k], best - away);
+        if (cost < 0)
+            continue;
+        best = cost + away;
+        s->source_x[mb] = (int8_t)x[k];
+        s->source_y[mb] = (int8_t)y[k];
+        if (cost * 8 * BK_EVERY <= around.healthy * s->good_enough)
+            return;
     }
+}
+
+/* Where the older content of a unit is taken from: so many small pixels away, and more exactly. */
+typedef struct {
+    int dx, dy;
+    float x, y;
+} bk_source;
+
+static bk_source older_content(bk_state *s, const bk_part *p, int r, int c) {
+    const int mb = (r / 2) * s->mb_cols + c;
+    bk_source from;
+    if (s->source_frame[mb] != s->frame)
+        find_source(s, p, r / 2, c);
+    if (s->source_x[mb] == BK_WITH_SCENE) {
+        scene_motion(s, r, c, &from.dx, &from.dy);
+        from.x = s->scene_x.shift + s->scene_x.per_col * (float)c + s->scene_x.per_row * (float)r;
+        from.y = s->scene_y.shift + s->scene_y.per_col * (float)c + s->scene_y.per_row * (float)r;
+    } else {
+        from.x = (float)(from.dx = s->source_x[mb]);
+        from.y = (float)(from.dy = s->source_y[mb]);
+    }
+    return from;
+}
+
+/* The content of one unit: at full size, small, and how lively it is. */
+typedef struct {
+    uint8_t *luma, *colour, *small, *small_colour;
+    int ls, cs, ss;     /* strides; of both small ones */
+    uint16_t *activity[BK_PER_UNIT];
+} bk_content;
+
+/* The same to copy from. */
+typedef struct {
+    const uint8_t *luma, *colour, *small, *small_colour;
+    int ls, cs, ss;
+    const uint16_t *activity[BK_PER_UNIT];
+} bk_older;
+
+/* Which plane a block belongs to, and where it is in that plane's tables. */
+static int plane_of(int b) { return b < BK_COLOUR ? 0 : b - 1; }
+static int place(const bk_state *s, int r, int c, int b) { return block_at(s, plane_of(b), r, b < BK_COLOUR ? 2 * c + b : c); }
+static bk_content content_now(const bk_state *s, int r, int c, int x, int y) {
+    bk_content u;
+    int b;
+    u.luma = s->luma + (size_t)y * s->ls + x;
+    u.colour = s->chroma + (size_t)(y / 2) * s->cs + x;
+    u.small = s->small + (size_t)(r * 4) * s->hw + c * 8;
+    u.small_colour = s->small_colour + (size_t)(r * 2) * s->hw + c * 8;
+    u.ls = s->ls;
+    u.cs = s->cs;
+    u.ss = s->hw;
+    for (b = 0; b < BK_PER_UNIT; b++)
+        u.activity[b] = s->activity[plane_of(b)] + place(s, r, c, b);
+    return u;
+}
+
+/* One colour out of interleaved pairs, the first or the second: every second byte. `width`: 8 or more. */
+static void copy_colour(int which, uint8_t *to, int to_stride, const uint8_t *from, int from_stride, int width, int rows) {
+    int x;
+#ifdef BK_NEON
+    const uint8x8_t mask = vreinterpret_u8_u16(vdup_n_u16(which ? 0xff00 : 0x00ff));
+    for (; rows > 0; rows--, to += to_stride, from += from_stride)
+        for (x = 0; x < width; x += 8) {
+            const int at = mini(x, width - 8);
+            vst1_u8(to + at, vbsl_u8(mask, vld1_u8(from + at), vld1_u8(to + at)));
+        }
+#else
+    for (; rows > 0; rows--, to += to_stride, from += from_stride)
+        for (x = which; x < width; x += 2)
+            to[x] = from[x];
+#endif
+}
+
+/* The blocks named in `blocks` of a unit that is w x h pixels where it is shown. `split`: where its second
+ * luma block begins there. */
+static void copy_content(const bk_older *from, const bk_content *to, int blocks, int w, int h, int split) {
+    int b;
+    for (b = 0; b < BK_PER_UNIT; b++) {
+        const int x = b == BK_RIGHT ? split : 0;
+        if (!(blocks >> b & 1))
+            continue;
+        if (BK_IS_COLOUR(b)) {
+            copy_colour(b - BK_COLOUR, to->colour, to->cs, from->colour, from->cs, w, h / 2);
+            copy_colour(b - BK_COLOUR, to->small_colour, to->ss, from->small_colour, from->ss, 8, 2);
+        } else {
+            copy_rows(to->luma + x, to->ls, from->luma + x, from->ls, b == BK_LEFT ? mini(split + 1, w) : w - split, h);
+            copy_rows(to->small + 4 * b, to->ss, from->small + 4 * b, from->ss, 4, 4);
+        }
+        *to->activity[b] = *from->activity[b];
+    }
+}
+
+/* Where the unit's second luma block begins, from the unit's left edge as shown (bk_unit_area). */
+static int split_at(const bk_state *s, int c) { return shown(c * 16 + 8, s->across) - (shown(c * 16, s->across) & ~1); }
+
+/* Where the older content of unit (r, c) is; it is shown at (x, y), w x h pixels. */
+static bk_older content_older(bk_state *s, const bk_part *p, int r, int c, int x, int y, int w, int h) {
+    /* pixels shown for a small one */
+    const float wide = s->across == BK_4_FOR_3 ? 8 / 3.0f : s->across == BK_3_FOR_2 ? 3.0f : 2.0f, high = s->down == BK_4_FOR_3 ? 8 / 3.0f : 2.0f;
+    const bk_source move = older_content(s, p, r, c);
+    const int small_x = clampi(c * 8 + move.dx, 0, s->hw - 8), small_y = clampi(r * 4 + move.dy, 0, s->hh - 4);
+    bk_older from;
+    int b;
+    from.luma = s->past_luma + (size_t)clampi(y + nearest(move.y * high), 0, s->height - h) * s->pls + clampi(x + nearest(move.x * wide), 0, s->width - w);
+    from.colour = s->past_chroma + (size_t)clampi(y / 2 + nearest(move.y * high / 2), 0, (s->height - h) / 2) * s->pcs +
+                  2 * clampi(x / 2 + nearest(move.x * wide / 2), 0, (s->width - w) / 2);
+    from.small = s->small_past + (size_t)small_y * s->hw + small_x;
+    from.small_colour = s->small_past_colour + (size_t)(small_y / 2) * s->hw + (small_x & ~1);
+    from.ls = s->pls;
+    from.cs = s->pcs;
+    from.ss = s->hw;
+    for (b = 0; b < BK_PER_UNIT; b++)
+        from.activity[b] = s->activity_past[plane_of(b)] + place(s, small_y / 4, small_x / 8, b);
+    return from;
+}
+
+/* One unit to be repaired: which blocks, from where, to where; w x h pixels where it is shown. */
+typedef struct {
+    int blocks, w, h, split;
+    bk_older from;
+    bk_content to;
+} bk_repair;
+
+/* Have the memory bring what a repair is going to use. */
+static void ask_for(const bk_repair *j) {
+    int k;
+    if (j->blocks & (1 << BK_LEFT | 1 << BK_RIGHT))
+        for (k = 0; k < j->h; k++) {
+            ask(j->from.luma + k * j->from.ls);
+            ask(j->to.luma + k * j->to.ls);
+        }
+    if (j->blocks & (1 << BK_COLOUR | 1 << BK_COLOUR_2))
+        for (k = 0; k < j->h / 2; k++) {
+            ask(j->from.colour + k * j->from.cs);
+            ask(j->to.colour + k * j->to.cs);
+        }
+}
+
+/* ---- the verdict ---------------------------------------------------------------------------- */
+
+#define BK_ALL_BLOCKS ((1 << BK_PER_UNIT) - 1)
+
+/*
+ * The evidence is gathered for eight units at a time, in four groups of eight blocks: the luma of the first four units
+ * and of the last four, and the two colours. In the last groups of a row some lie beyond the picture; they are
+ * worked out like the others and left out in the end.
+ */
+
+/* The evidence for the filter, for units c .. c + 7 of row r. */
+static void quick_evidence(const bk_state *s, int r, int c, v8 e[BK_GROUPS][BK_ALL]) {
+    v8 ends[BK_GROUPS], all[BK_GROUPS]; /* top and bottom; all four borders */
+    int g;
+    for (g = 0; g < BK_GROUPS; g++) {
+        const int plane = g < BK_GROUP_COLOUR ? 0 : g - 1, x = g < BK_GROUP_COLOUR ? 2 * c + 8 * g : c;
+        const int first = block_at(s, plane, r, x);
+        const uint16_t *side = s->left_right[plane] + first, *top = s->top_bottom[plane] + first;
+        v8 *to = e[g];
+        to[BK_E_TOP] = v_load(top);
+        to[BK_E_BOTTOM] = v_load(top + s->pitch[plane]);
+        to[BK_E_LEFT] = v_load(side);
+        to[BK_E_RIGHT] = v_load(side + 1);
+        ends[g] = to[BK_E_TOP] + to[BK_E_BOTTOM];
+        all[g] = ends[g] + to[BK_E_LEFT] + to[BK_E_RIGHT];
+        to[BK_E_PAST_ACTIVITY] = v_load(s->activity_past[plane] + first);
+        to[BK_E_UNLIKE] = v_load(s->apart[plane] + first);
+        to[BK_E_LEVEL] = v_abs(v_load(s->level[plane] + first));
+    }
+    for (g = 0; g < 2; g++) {
+        e[g][BK_E_OTHERS] = v_twice(all[BK_GROUP_COLOUR] + all[BK_GROUP_COLOUR_2], g);
+        e[g][BK_E_UNLIKE_OTHERS] = v_twice(e[BK_GROUP_COLOUR][BK_E_UNLIKE] + e[BK_GROUP_COLOUR_2][BK_E_UNLIKE], g);
+        e[BK_GROUP_COLOUR + g][BK_E_OTHERS] = v_pairs(ends[BK_LUMA_1], ends[BK_LUMA_2]);
+        e[BK_GROUP_COLOUR + g][BK_E_UNLIKE_OTHERS] = v_pairs(e[BK_LUMA_1][BK_E_UNLIKE], e[BK_LUMA_2][BK_E_UNLIKE]);
+    }
+}
+
+/* The middle of the eight around each of eight blocks, the first of them at `first`: the mean of the fourth and the fifth. */
+static v8 v_middle(const int16_t *first, int pitch) {
+    v8 v[8], low, high;
+    int k;
+#define BK_ORDER(a, b)              \
+    do {                            \
+        const v8 low_ = v_min(a, b); \
+        b = v_max(a, b);            \
+        a = low_;                   \
+    } while (0)
+    for (k = 0; k < 3; k++) {
+        v[k] = v_load(first - pitch - 1 + k);
+        v[5 + k] = v_load(first + pitch - 1 + k);
+    }
+    v[3] = v_load(first - 1);
+    v[4] = v_load(first + 1);
+    for (k = 0; k < 8; k += 4) {
+        BK_ORDER(v[k], v[k + 1]);
+        BK_ORDER(v[k + 2], v[k + 3]);
+        BK_ORDER(v[k], v[k + 2]);
+        BK_ORDER(v[k + 1], v[k + 3]);
+        BK_ORDER(v[k + 1], v[k + 2]);
+    }
+#undef BK_ORDER
+    /* two sorted fours: the fourth and fifth of all are the largest of the smaller and the smallest of the larger halves */
+    low = v_max(v_max(v_min(v[0], v[7]), v_min(v[1], v[6])), v_max(v_min(v[2], v[5]), v_min(v[3], v[4])));
+    high = v_min(v_min(v_max(v[0], v[7]), v_max(v[1], v[6])), v_min(v_max(v[2], v[5]), v_max(v[3], v[4])));
+    return v_between(low, high);
+}
+
+/* More about the blocks of one group alone, for those that are still open. */
+static void more_evidence(const bk_state *s, int r, int c, int g, v8 *to) {
+    const int luma = g < BK_GROUP_COLOUR, plane = luma ? 0 : g - 1, x = luma ? 2 * c + 8 * g : c;
+    const int first = block_at(s, plane, r, x), pitch = s->pitch[plane];
+    const uint16_t *side = s->left_right[plane] + first, *top = s->top_bottom[plane] + first;
+    const v8 above = v_load(top), below = v_load(top + pitch), left = v_load(side), right = v_load(side + 1);
+    to[BK_E_SECOND] = v_min(v_max(v_min(above, below), v_min(left, right)), v_min(v_max(above, below), v_max(left, right)));
+    to[BK_E_ACTIVITY] = v_load(s->activity[plane] + first);
+    to[BK_E_ROUGH] = v_load(s->rough[plane] + first);
+    to[BK_E_NEAR_UNLIKE] = v_middle(s->apart[plane] + first, pitch);
+    to[BK_E_NEAR_ROUGH] = v_middle(s->rough[plane] + first, pitch);
+    to[BK_E_LEVEL_APART] = v_apart(v_load(s->level[plane] + first), v_middle(s->level[plane] + first, pitch));
+}
+
+/* The evidence of eight blocks, given as levels, as the judge takes it: block by block, counted from the middle. */
+static void inputs(const uint8_t (*levels)[8], int count, int8_t in[8][BK_NET_IN]) {
+    int k, i;
+#ifdef BK_NEON
+    const uint8x8_t middle = vdup_n_u8(BK_LEVELS / 2);
+    for (k = 0; k < count; k += 8) { /* (BK_NET_IN is a multiple of 8) */
+        int8x8_t v[8];
+        int8x8x2_t a, b, c, d;
+        int16x4x2_t ac, bd, ac2, bd2;
+        int32x2x2_t t;
+        for (i = 0; i < 8; i++)
+            v[i] = k + i < count ? vreinterpret_s8_u8(vsub_u8(vld1_u8(levels[k + i]), middle)) : vdup_n_s8(0);
+        a = vtrn_s8(v[0], v[1]);
+        b = vtrn_s8(v[2], v[3]);
+        c = vtrn_s8(v[4], v[5]);
+        d = vtrn_s8(v[6], v[7]);
+        ac = vtrn_s16(vreinterpret_s16_s8(a.val[0]), vreinterpret_s16_s8(b.val[0]));
+        ac2 = vtrn_s16(vreinterpret_s16_s8(c.val[0]), vreinterpret_s16_s8(d.val[0]));
+        bd = vtrn_s16(vreinterpret_s16_s8(a.val[1]), vreinterpret_s16_s8(b.val[1]));
+        bd2 = vtrn_s16(vreinterpret_s16_s8(c.val[1]), vreinterpret_s16_s8(d.val[1]));
+#define BK_TWO(x, y, first)                                                                   \
+    t = vtrn_s32(vreinterpret_s32_s16(x), vreinterpret_s32_s16(y));                           \
+    vst1_s8(in[first] + k, vreinterpret_s8_s32(t.val[0]));                                    \
+    vst1_s8(in[first + 4] + k, vreinterpret_s8_s32(t.val[1]))
+        BK_TWO(ac.val[0], ac2.val[0], 0);
+        BK_TWO(bd.val[0], bd2.val[0], 1);
+        BK_TWO(ac.val[1], ac2.val[1], 2);
+        BK_TWO(bd.val[1], bd2.val[1], 3);
+#undef BK_TWO
+    }
+#else
+    for (k = 0; k < count; k++)
+        for (i = 0; i < 8; i++)
+            in[i][k] = (int8_t)(levels[k][i] - BK_LEVELS / 2);
+#endif
+}
+
+/* The weights of eight blocks, and these times their level, difference and rough part, added to the cell of the first
+ * four and to that of the last four. */
+static void add_products(bk_cell *a, bk_cell *b, v8 weight, v8 level, v8 apart, v8 rough, int blocks) {
+    const v8 what[4] = {v_all(1), level, apart, rough};
+    int k;
+    if (!blocks)
+        return;
+    for (k = 0; k < 4; k++) {
+#ifdef BK_NEON
+        vst1q_s32(a->sum[k], vmlal_s16(vld1q_s32(a->sum[k]), vget_low_s16(weight), vget_low_s16(what[k])));
+        vst1q_s32(b->sum[k], vmlal_s16(vld1q_s32(b->sum[k]), vget_high_s16(weight), vget_high_s16(what[k])));
+#else
+        int i;
+        for (i = 0; i < 4; i++) {
+            a->sum[k][i] += weight[i] * what[k][i];
+            /* NOLINTNEXTLINE(clang-analyzer-core.UndefinedBinaryOperatorResult): it does not follow vectors in an array */
+            b->sum[k][i] += weight[4 + i] * what[k][4 + i];
+        }
+#endif
+    }
+}
+
+/*
+ * The first opinion about units c .. c + 7 of row r (n of them in the picture): a quick score. It settles most of them:
+ * clean. For the others, what is known so far is kept for the judge. All of them add to the picture of the damage.
+ */
+static void look_quickly(bk_state *s, bk_part *p, int r, int c, int n) {
+    static const int16_t count[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const int cell = c / BK_CELL;
+    v8 e[BK_GROUPS][BK_ALL], whole = v_all(0), of_luma[2];
+    uint16_t *damage = s->damage + block_at(s, 1, r, c);
+    int16_t sums[8];
+    int g, k;
+    for (g = 0; g < 3; g++) { /* what the reading left behind about the units after the next ones */
+        const int soon = block_at(s, g, r, g ? c + 3 * BK_AT_ONCE : 2 * (c + 3 * BK_AT_ONCE));
+        ask((const uint8_t *)(s->left_right[g] + soon));
+        ask((const uint8_t *)(s->top_bottom[g] + soon + s->pitch[g]));
+        ask((const uint8_t *)(s->activity_past[g] + soon));
+    }
+    quick_evidence(s, r, c, e);
+    for (g = 0; g < BK_GROUPS; g++) {
+        const int kind = g >= BK_GROUP_COLOUR, plane = kind ? g - 1 : 0, blocks = kind ? n : clampi(2 * n - 8 * g, 0, 8);
+        const int first = block_at(s, plane, r, kind ? c : 2 * c + 8 * g);
+        const v8 there = v_load(count) < v_all(blocks); /* all bits set */
+        bk_open *o = &p->open[p->opens];
+        v8 quick, broken;
+        unsigned open;
+        to_levels(e[g] + BK_QUICK, o->levels, BK_IN_FILTER);
+        quick = quick_score(&bk_filter[kind], (const uint8_t(*)[8])o->levels, BK_IN_FILTER);
+        open = v_reach(quick, bk_settled[kind]) & ((1u << blocks) - 1);
+#ifdef BK_LOG
+        v_store(o->quick, quick);
+        o->settled = (uint8_t)~open;
+        open = (1u << blocks) - 1;
+#endif
+        /* 0 .. 256: how broken it looks. 256 means a score of 2.0 or more */
+        broken = v_min(v_max(quick + v_all(128), v_all(0)), v_all(256)) & there;
+        if (r % BK_SUM_ROWS == 0) {
+            /* eight blocks of luma are one cell, of a colour two (the second may lie beyond the picture: its weights are 0) */
+            bk_cell *to = p->cells[plane] + cell + (kind ? 0 : g);
+            add_products(to, kind && cell + 1 < s->cell_cols ? to + 1 : to, (v_all(256) - broken) & there, v_load(s->level[plane] + first),
+                         e[g][BK_E_UNLIKE], v_load(s->rough[plane] + first), blocks);
+        }
+        if (kind)
+            whole = whole + broken;
+        else
+            of_luma[g] = broken;
+        if (open) {
+            v_store(o->damage, broken);
+            o->row = (int16_t)r;
+            o->col = (int16_t)c;
+            o->group = (uint8_t)g;
+            o->open = (uint8_t)open;
+            p->opens++;
+        }
+    }
+    whole = whole + v_pairs(of_luma[0], of_luma[1]);
+    v_store(sums, whole);
+    for (k = 0; k < n; k++) {
+        damage[k] = (uint16_t)sums[k];
+        p->damage += (uint32_t)sums[k];
+    }
+}
+
+/* The sums of the row of cells a part is at, once it is through with it: four each. */
+static void add_up_cells(bk_state *s, bk_part *p, int row) {
+    int k, i, n;
+    for (k = 0; k < 3; k++) {
+        bk_total *to = s->totals[k] + (row + (p != &s->part[0])) * s->cell_cols;
+        for (i = 0; i < s->cell_cols; i++) {
+#ifdef BK_NEON
+            int32x2_t of[4];
+            for (n = 0; n < 4; n++) {
+                const int32x4_t four = vld1q_s32(p->cells[k][i].sum[n]);
+                of[n] = vadd_s32(vget_low_s32(four), vget_high_s32(four));
+            }
+            vst1q_s32(to[i].sum, vcombine_s32(vpadd_s32(of[0], of[1]), vpadd_s32(of[2], of[3])));
+#else
+            for (n = 0; n < 4; n++) {
+                const int32_t *four = p->cells[k][i].sum[n];
+                to[i].sum[n] = four[0] + four[1] + four[2] + four[3];
+            }
+#endif
+        }
+        memset(p->cells[k], 0, (size_t)s->cell_cols * sizeof(bk_cell));
+    }
+}
+
+/* That for band r. */
+static void quick_band(bk_state *s, bk_part *p, int r) {
+    int k, i, c;
+    for (k = 0; k < 3; k++) {
+        const int wide = k ? s->cols : s->blocks;
+        int16_t *to = s->score[k] + block_at(s, k, r, 0);
+        for (i = 0; i < wide; i++)
+            to[i] = -BK_CERTAIN;
+    }
+    for (c = 0; c < s->cols; c += BK_AT_ONCE)
+        look_quickly(s, p, r, c, mini(s->cols - c, BK_AT_ONCE));
+    repeat_sides(s, s->damage, 1, r);
+    if (r == p->hi - 1 || r % BK_CELL == BK_CELL - 1)
+        add_up_cells(s, p, r / BK_CELL);
+}
+
+/* A step: how every unit differs from the past, and the first opinion about it. */
+static void first_part(bk_state *s, bk_part *p) {
+    int mr, r, k;
+    p->opens = 0;
+    p->damage = 0;
+    for (k = 0; k < 3; k++)
+        memset(p->cells[k], 0, (size_t)s->cell_cols * sizeof(bk_cell));
+    for (mr = p->mb_lo; mr < p->mb_hi; mr++) {
+        BK_PART_TIMED(p, 16, "f.match", match_row(s, p, mr));
+        for (r = 2 * mr; r < mini(2 * mr + 2, s->rows); r++)
+            BK_PART_TIMED(p, 17, "f.quick", quick_band(s, p, r));
+    }
+}
+
+/* What is usual around each cell, and how broken the frame looks as a whole. */
+static void survey(bk_state *s) {
+    typedef int32_t bk_four __attribute__((vector_size(16)));
+    const uint32_t damage = s->part[0].damage + s->part[1].damage;
+    int k, i, j, n;
+    for (k = 0; k < 3; k++) {
+        bk_total *cells = s->totals[k];
+        const int seam = s->part[1].lo / BK_CELL;
+        if (s->part[1].lo < s->part[1].hi) { /* close the gap between the parts */
+            if (s->part[1].lo % BK_CELL) {
+                for (i = 0; i < s->cell_cols; i++)
+                    for (n = 0; n < 4; n++)
+                        cells[(seam + 1) * s->cell_cols + i].sum[n] += cells[seam * s->cell_cols + i].sum[n];
+            }
+            memmove(cells + seam * s->cell_cols, cells + (seam + 1) * s->cell_cols, (size_t)(s->cell_rows - seam) * s->cell_cols * sizeof *cells);
+        }
+        for (i = 0; i < s->cell_rows; i++) {
+            const int y0 = maxi(i - 1, 0), y1 = mini(i + 2, s->cell_rows), rows = (mini(y1 * BK_CELL, s->rows) + BK_SUM_ROWS - 1) / BK_SUM_ROWS - y0 * BK_CELL / BK_SUM_ROWS;
+            bk_four before = {0, 0, 0, 0}, here = before;
+            for (j = 0; j <= s->cell_cols; j++) { /* column by column, each one the sum of up to three cells */
+                bk_four next = {0, 0, 0, 0}, one, sum;
+                bk_usual *u = s->usual[k] + i * s->cell_cols + j - 1;
+                float share;
+                int most;
+                if (j < s->cell_cols)
+                    for (n = y0; n < y1; n++) {
+                        memcpy(&one, cells[n * s->cell_cols + j].sum, sizeof one);
+                        next += one;
+                    }
+                sum = before + here + next;
+                before = here;
+                here = next;
+                if (!j)
+                    continue;
+                most = rows * (mini(mini(j + 1, s->cell_cols) * BK_CELL, s->cols) - maxi(j - 2, 0) * BK_CELL) * (k ? 256 : 512);
+                share = 1 / (float)(sum[0] + 64);
+                u->level = (int16_t)((float)sum[1] * share);
+                u->unlike = (int16_t)level_of((int)((float)sum[2] * share));
+                u->rough = (int16_t)level_of((int)((float)sum[3] * share));
+                u->damage = (int16_t)((float)(most - sum[0]) * (BK_LEVELS - 1) / (float)most);
+            }
+        }
+    }
+    s->frame_damage = level_of((int)((double)damage * 64 / (s->rows * s->cols)));
+    repeat_ends(s, s->damage, 1);
+    for (k = 0; k < 3; k++) {
+        repeat_ends(s, s->apart[k], k);
+        repeat_ends(s, s->rough[k], k);
+        repeat_ends(s, s->level[k], k);
+    }
+}
+
+static const int16_t bk_last_four[8] = {0, 0, 0, 0, -1, -1, -1, -1};
+
+/* The evidence of that, for one group of blocks, as levels. */
+static void wide_evidence(const bk_state *s, const bk_open *o, uint8_t (*to)[8]) {
+    const int g = o->group, plane = g < BK_GROUP_COLOUR ? 0 : g - 1, r = o->row, c = o->col;
+    const uint16_t *damage = s->damage + block_at(s, 1, r, c);
+    const int cell = (r / BK_CELL) * s->cell_cols + c / BK_CELL + (g == BK_LUMA_2);
+    const bk_usual *u = s->usual[plane] + mini(cell, (r / BK_CELL + 1) * s->cell_cols - 1);
+    const bk_usual *u2 = plane && c / BK_CELL + 1 < s->cell_cols ? u + 1 : u; /* of the last four */
+    const v8 last = v_load(bk_last_four);
+    const v8 level = v_load(s->level[plane] + block_at(s, plane, r, plane ? c : 2 * c + 8 * g));
+    const v8 apart = v_apart(level, (v_all(u->level) & ~last) | (v_all(u2->level) & last));
+    v8 near = v_load(damage - 1) + v_load(damage + 1), unit = v_load(damage);
+    near = near + near + v_load(damage - s->pitch[1]) + v_load(damage + s->pitch[1]);
+    if (!plane) {
+        near = v_twice(near, g);
+        unit = v_twice(unit, g);
+    }
+    to_levels(&apart, to + BK_E_WIDE_LEVEL - BK_OWN, 1);
+    memset(to[BK_E_WIDE_UNLIKE - BK_OWN], u->unlike, 4);
+    memset(to[BK_E_WIDE_UNLIKE - BK_OWN] + 4, u2->unlike, 4);
+    memset(to[BK_E_WIDE_ROUGH - BK_OWN], u->rough, 4);
+    memset(to[BK_E_WIDE_ROUGH - BK_OWN] + 4, u2->rough, 4);
+    memset(to[BK_E_WIDE_DAMAGE - BK_OWN], u->damage, 4);
+    memset(to[BK_E_WIDE_DAMAGE - BK_OWN] + 4, u2->damage, 4);
+    memset(to[BK_E_FRAME_DAMAGE - BK_OWN], s->frame_damage, 8);
+    v_store_bytes(to[BK_E_UNIT_DAMAGE - BK_OWN], v_shift_right((unit - v_load(o->damage)) * v_all(5), 5)); /* 0 .. 120 */
+    v_store_bytes(to[BK_E_NEAR_DAMAGE - BK_OWN], v_shift_right(near * v_all(5), 8));                          /* the same */
+}
+
+/*
+ * Score what is open. Knowing the surroundings, another quick score settles most of it: clean, or broken beyond doubt.
+ * What is left keeps that score too, for the case that there is no time for more, and is counted by how close it is.
+ */
+static void sift(bk_state *s, bk_part *p, bk_open *o) {
+    const int g = o->group, kind = g >= BK_GROUP_COLOUR, plane = kind ? g - 1 : 0;
+    int16_t *score = s->score[plane] + block_at(s, plane, o->row, kind ? o->col : 2 * o->col + 8 * g), scores[8];
+    uint8_t around[BK_ALL - BK_OWN][8];
+    unsigned clean, sure, left, bad;
+    v8 wide;
+#ifdef BK_LOG
+    int i;
+#endif
+    wide_evidence(s, o, around);
+    wide = wide_score(&bk_wide[kind], (const uint8_t(*)[8])o->levels, (const uint8_t(*)[8])around);
+    v_store(scores, wide);
+    clean = ~v_reach(wide, bk_settled_wide[kind]);
+    sure = v_reach(wide, bk_sure[kind]) & o->open;
+    left = o->open & ~(clean | sure);
+    bad = v_reach(wide, 1) & o->open;
+    p->looks_broken += __builtin_popcount(kind ? bad : (bad | bad >> 1) & 0x55); /* roughly: a unit may be counted for more than one plane */
+#ifdef BK_LOG
+    o->sifted = (uint8_t)(clean | sure);
+    for (i = 0; i < 8; i++)
+        if (o->open >> i & 1)
+            score[i] = (int16_t)(o->settled >> i & 1 ? -BK_CERTAIN : sure >> i & 1 ? BK_CERTAIN : -BK_CERTAIN);
+    left &= ~(unsigned)o->settled; /* (the judge looks at all of them) */
+#else
+    for (; sure; sure &= sure - 1)
+        score[__builtin_ctz(sure)] = BK_CERTAIN;
+    o->open = (uint8_t)left;
+#endif
+    for (; left; left &= left - 1) {
+        const int k = __builtin_ctz(left), v = scores[k];
+        score[k] = (int16_t)clampi(v * (256 / BK_QUICK_ONE), 1 - BK_CERTAIN, BK_CERTAIN - 1);
+        p->close[mini(abs(v) / BK_CLOSENESS, BK_CLOSE_STEPS - 1)]++;
+    }
+}
+
+/* The judge's verdict on what is still open of a group, as far as it is among the closest calls (see judge_part). */
+static void judge_open(bk_state *s, bk_part *p, const bk_open *o, int closest) {
+    const int r = o->row, c = o->col, g = o->group, kind = g >= BK_GROUP_COLOUR, plane = kind ? g - 1 : 0;
+    const int first = block_at(s, plane, r, kind ? c : 2 * c + 8 * g);
+    int16_t *score = s->score[plane] + first;
+    v8 e[BK_ALL];
+    uint8_t levels[BK_ALL][8];
+    int8_t in[8][BK_NET_IN];
+    unsigned open = o->open;
+#ifndef BK_LOG
+    if (closest < BK_CERTAIN)
+        open &= ~v_reach(v_abs(v_load(score)), closest);
+#else
+    int k;
+    (void)closest;
+#endif
+    if (!open || !spend(p, __builtin_popcount(open) * BK_WORK_JUDGE))
+        return;
+    more_evidence(s, r, c, g, e);
+    to_levels(e, levels, BK_QUICK);
+    memcpy(levels + BK_QUICK, o->levels, sizeof o->levels);
+    to_levels(e + BK_QUICK_END, levels + BK_QUICK_END, BK_OWN - BK_QUICK_END);
+    wide_evidence(s, o, levels + BK_OWN);
+    inputs((const uint8_t(*)[8])levels, BK_ALL, in);
+    for (; open; open &= open - 1) {
+        const int i = __builtin_ctz(open), verdict = judge(&bk_judge[kind], in[i]);
+#ifdef BK_LOG
+        if (s->log) {
+            const int unit = r * s->cols + c + (kind ? i : 4 * g + i / 2), b = kind ? 1 + plane : i % 2;
+            int32_t *to = s->log + (size_t)(unit * BK_PER_UNIT + b) * (BK_ALL + 3);
+            for (k = 0; k < BK_ALL; k++)
+                to[k] = in[i][k] + BK_LEVELS / 2;
+            to[BK_ALL] = o->quick[i] * (256 / BK_QUICK_ONE);
+            to[BK_ALL + 1] = verdict;
+            to[BK_ALL + 2] = s->age[plane][first + i];
+        }
+        if ((o->settled | o->sifted) >> i & 1)
+            continue;
+#endif
+        score[i] = (int16_t)verdict;
+    }
+}
+
+/*
+ * Which blocks of units c .. c + n - 1 of a row are to be repaired: a byte for each unit, a bit for each block.
+ *
+ * A block held too long is let go: a picture that looks healthy but no longer updates is worse than
+ * one that looks broken. It then stays under distrust, shown as received, until it has been seen
+ * clean; otherwise a long breakup would be frozen again the moment it was let go. The same goes
+ * for a block that was not repaired in time. Returns whether there are any.
+ */
+static int to_repair(bk_state *s, int r, int c, int n, uint8_t *to) {
+    uint8_t *distrust = s->distrust + r * s->cols + c;
+    uint64_t any = 0;
+    int k, b;
+#ifdef BK_NEON
+    if (n == BK_AT_ONCE) { /* (where a row ends, distrust goes on with the next one, which may be the other part's) */
+        const int in_luma = block_at(s, 0, r, 2 * c), in_colour = block_at(s, 1, r, c);
+        const int16x8x2_t luma = vld2q_s16(s->score[0] + in_luma);
+        const uint8x8x2_t held = vld2_u8(s->age[0] + in_luma);
+        const int16x8_t none = vdupq_n_s16(0);
+        const uint8x8_t most = vdup_n_u8((uint8_t)s->max_hold);
+        uint8x8_t broken, too_long, trust;
+#define BK_BIT(mask, b) vand_u8(mask, vdup_n_u8(1 << (b)))
+        broken = vorr_u8(vorr_u8(BK_BIT(vmovn_u16(vcgtq_s16(luma.val[0], none)), BK_LEFT), BK_BIT(vmovn_u16(vcgtq_s16(luma.val[1], none)), BK_RIGHT)),
+                         vorr_u8(BK_BIT(vmovn_u16(vcgtq_s16(vld1q_s16(s->score[1] + in_colour), none)), BK_COLOUR),
+                                 BK_BIT(vmovn_u16(vcgtq_s16(vld1q_s16(s->score[2] + in_colour), none)), BK_COLOUR_2)));
+        too_long = vorr_u8(vorr_u8(BK_BIT(vcge_u8(held.val[0], most), BK_LEFT), BK_BIT(vcge_u8(held.val[1], most), BK_RIGHT)),
+                           vorr_u8(BK_BIT(vcge_u8(vld1_u8(s->age[1] + in_colour), most), BK_COLOUR), BK_BIT(vcge_u8(vld1_u8(s->age[2] + in_colour), most), BK_COLOUR_2)));
+#undef BK_BIT
+        trust = vand_u8(broken, vorr_u8(vld1_u8(distrust), too_long));
+        vst1_u8(distrust, trust);
+        vst1_u8(to, vbic_u8(broken, trust));
+        memcpy(&any, to, 8);
+        return any != 0;
+    }
+#endif
+    for (k = 0; k < n; k++) {
+        int broken = 0, too_long = 0;
+        for (b = 0; b < BK_PER_UNIT; b++) {
+            broken |= (s->score[plane_of(b)][place(s, r, c + k, b)] > 0) << b;
+            too_long |= (s->age[plane_of(b)][place(s, r, c + k, b)] >= s->max_hold) << b;
+        }
+        distrust[k] = (uint8_t)(broken & (distrust[k] | too_long));
+        to[k] = (uint8_t)(broken & ~distrust[k]);
+    }
+    for (; k < BK_AT_ONCE; k++)
+        to[k] = 0;
+    memcpy(&any, to, sizeof any);
+    return any != 0;
+}
+
+/* How long each block of a row has been held now. */
+static void grow_older(bk_state *s, int r, const uint8_t *repaired, int any) {
+    int k, c, b;
+    if (any)
+        for (c = 0; c < s->cols; c++)
+            for (b = 0; repaired[c] && b < BK_PER_UNIT; b++)
+                if (repaired[c] >> b & 1)
+                    s->age[plane_of(b)][place(s, r, c, b)]++;
+    for (k = 0; k < 3; k++) {
+        const int wide = k ? s->cols : s->blocks;
+        uint8_t *age = s->age[k] + block_at(s, k, r, 0);
+        if (!any)
+            memset(age, 0, (size_t)wide);
+        else
+            for (c = 0; c < wide; c++) {
+                const int bit = k ? repaired[c] >> (k + 1) & 1 : repaired[c / 2] >> (c & 1) & 1;
+                age[c] = bit ? age[c] : 0;
+            }
+    }
+}
+
+/* Have the memory bring the small pixels of eight units, now and where the past most likely has them. */
+static void ask_for_small_units(const bk_state *s, int r, int c) {
+    int dx, dy, k;
+    const uint8_t *now = s->small + (size_t)(r * 4) * s->hw + c * 8, *past;
+    scene_motion(s, r, c, &dx, &dy);
+    past = s->small_past + (size_t)clampi(r * 4 + dy, 0, s->hh - 4) * s->hw + c * 8 + dx;
+    for (k = 0; k < 4; k++) {
+        ask(now + k * s->hw);
+        ask(past + k * s->hw);
+    }
+    now = s->small_colour + (size_t)(r * 2) * s->hw + c * 8;
+    past = s->small_past_colour + (size_t)(clampi(r * 4 + dy, 0, s->hh - 4) / 2) * s->hw + c * 8 + dx;
+    for (k = 0; k < 2; k++) {
+        ask(now + k * s->hw);
+        ask(past + k * s->hw);
+    }
+}
+
+/*
+ * What repairing a unit is worth: how far its broken blocks are from the older content, in grey levels, added up. What
+ * nobody would see is worth nothing, and nothing counts for more than BK_PLAIN.
+ */
+static int worth(const bk_state *s, int r, int c, int broken) {
+    int b, sum = 0;
+    for (b = 0; b < BK_PER_UNIT; b++)
+        if (broken >> b & 1) {
+            const int plane = plane_of(b), apart = s->apart[plane][place(s, r, c, b)] >> (plane ? 3 : 4);
+            sum += apart < BK_UNSEEN ? 0 : mini(apart, BK_PLAIN);
+        }
+    return sum;
+}
+
+/*
+ * What is to be repaired in row r (to s->broken), and how many units are worth how much (to p->worth).
+ */
+static void plan_repairs(bk_state *s, bk_part *p, int r) {
+    uint8_t *row = s->broken + r * s->cols, units[BK_AT_ONCE];
+    int c, k;
+    for (c = 0; c < s->cols; c += BK_AT_ONCE) {
+        const int n = mini(s->cols - c, BK_AT_ONCE);
+        const int some = to_repair(s, r, c, n, units);
+        for (k = 0; some && k < n; k++)
+            if (units[k]) {
+                const int value = worth(s, r, c + k, units[k]);
+                if (value)
+                    p->worth[value * BK_WORTH_STEPS / (BK_PER_UNIT * BK_PLAIN + 1)]++;
+                else
+                    units[k] = 0;
+            }
+        memcpy(row + c, units, (size_t)n);
+    }
+}
+
+/* Repair row r: every unit worth at least the step `least`, and `more` of those worth one step less. */
+static void repair_band(bk_state *s, bk_part *p, int r, int least, int *more) {
+    uint8_t row[BK_MOST_UNITS];
+    bk_repair jobs[BK_SOON];
+    uint32_t any = 0; /* a bit for every eight units */
+    int c, count = 0;
+    memcpy(row, s->broken + r * s->cols, (size_t)s->cols);
+    for (c = 0; c < s->cols; c++) {
+        if (!row[c])
+            continue;
+        if (least > 0) {
+            const int value = worth(s, r, c, row[c]) * BK_WORTH_STEPS / (BK_PER_UNIT * BK_PLAIN + 1);
+            if (value < least - 1 || (value == least - 1 && --*more < 0)) {
+                s->distrust[r * s->cols + c] |= row[c]; /* the next frame's past is broken there */
+                row[c] = 0;
+                continue;
+            }
+        }
+        any |= 1u << (c / BK_AT_ONCE);
+        p->flagged++;
+    }
+    for (c = 0; c < s->cols; c += BK_AT_ONCE)
+        if (any >> (c / BK_AT_ONCE) & 1)
+            ask_for_small_units(s, r, c);
+    for (c = 0; any && c < s->cols; c++) {
+        bk_repair *j = &jobs[count % BK_SOON];
+        int x, y;
+        if (!row[c])
+            continue;
+        if (count >= BK_SOON)
+            copy_content(&j->from, &j->to, j->blocks, j->w, j->h, j->split);
+        bk_unit_area(s, r, c, &x, &y, &j->w, &j->h);
+        j->blocks = row[c];
+        j->split = split_at(s, c);
+        j->to = content_now(s, r, c, x, y);
+        j->from = content_older(s, p, r, c, x, y, j->w, j->h);
+        ask_for(j);
+        count++;
+    }
+    for (c = maxi(count - BK_SOON, 0); c < count; c++) {
+        const bk_repair *j = &jobs[c % BK_SOON];
+        copy_content(&j->from, &j->to, j->blocks, j->w, j->h, j->split);
+    }
+    memcpy(s->broken + r * s->cols, row, (size_t)s->cols);
+    grow_older(s, r, row, any != 0);
+}
+
+/* ---- the frame ------------------------------------------------------------------------------ */
+
+/* The first step of a part (run_step): reading the frame. */
+/* cppcheck-suppress constParameterCallback ; the steps of run_step have one type */
+static void read_part(bk_state *s, bk_part *p) {
+    int r;
+    for (r = p->lo; r < p->hi; r++)
+        read_band(s, p, r);
+}
+
+/*
+ * The verdicts. The judge takes the closest calls, as many as there is time for beside the repairs; for the others the
+ * quick score decides. (Usually there is time for all.)
+ */
+static void judge_part(bk_state *s, bk_part *p) {
+    int k, left, closest;
+    p->looks_broken = 0;
+    memset(p->close, 0, sizeof p->close);
+    for (k = 0; k < p->opens; k++) {
+        ask((const uint8_t *)&p->open[mini(k + 4, p->opens)]);
+        ask((const uint8_t *)&p->open[mini(k + 4, p->opens)] + 64);
+        sift(s, p, &p->open[k]);
+    }
+    left = (p->work_left - p->looks_broken * BK_WORK_REPAIR) / BK_WORK_JUDGE;
+    for (k = 0; k < BK_CLOSE_STEPS && p->close[k] <= left; k++)
+        left -= p->close[k];
+    p->limited |= k < BK_CLOSE_STEPS;
+    closest = k < BK_CLOSE_STEPS ? k * BK_CLOSENESS * (256 / BK_QUICK_ONE) : BK_CERTAIN;
+    for (k = 0; k < p->opens && closest; k++) {
+        ask((const uint8_t *)&p->open[mini(k + 4, p->opens)]);
+        judge_open(s, p, &p->open[k], closest);
+    }
+}
+
+/* Repair what the judge found, the units first that are worth it most, as far as there is time. Only when every verdict
+ * is in: the evidence is about the frame as it was received. */
+static void repair_part(bk_state *s, bk_part *p) {
+    int r, k, left = p->work_left / BK_WORK_REPAIR, count = 0;
+    memset(p->worth, 0, sizeof p->worth);
+    for (r = p->lo; r < p->hi; r++)
+        plan_repairs(s, p, r);
+    for (k = BK_WORTH_STEPS; k > 0 && count + p->worth[k - 1] <= left; k--)
+        count += p->worth[k - 1];
+    p->limited |= k > 0;
+    left -= count;
+    for (r = p->lo; r < p->hi; r++)
+        repair_band(s, p, r, k, &left);
+    spend(p, p->flagged * BK_WORK_REPAIR);
 }
 
 #ifdef BK_THREADS
@@ -1409,7 +2513,7 @@ static void *worker_main(void *arg) {
             break;
         s->job = 0;
         pthread_mutex_unlock(&s->lock);
-        run_part(s, &s->part[1]);
+        s->step(s, &s->part[1]);
         pthread_mutex_lock(&s->lock);
         s->finished = 1;
         pthread_cond_signal(&s->done);
@@ -1419,57 +2523,64 @@ static void *worker_main(void *arg) {
 }
 #endif
 
-/* Set the parts up for this frame: which bands, which share of the work limit, which stretch of the lists. */
+/* Set the parts up for this frame: which bands, which share of the work limit. */
 static void plan_parts(bk_state *s) {
-    const int limit = s->work_limit;
     bk_part *top = &s->part[0], *bottom = &s->part[1], *whole = &s->whole;
-    int h = s->seam ? s->seam : s->rows;
-    memset(s->part, 0, sizeof s->part);
-    memset(whole, 0, sizeof *whole);
+    const int h = s->seam ? s->seam : s->rows;
     top->lo = 0;
     top->hi = h;
     top->mb_lo = 0;
     top->mb_hi = s->seam ? h / 2 : s->mb_rows;
-    top->judge_lo = 0;
-    top->judge_hi = s->seam ? h - BK_JUDGE_LAG : s->rows;
     bottom->lo = h;
     bottom->hi = s->rows;
     bottom->mb_lo = top->mb_hi;
     bottom->mb_hi = s->mb_rows;
-    bottom->judge_lo = s->seam ? h + BK_JUDGE_LAG - 1 : s->rows;
-    bottom->judge_hi = s->rows;
     whole->mb_lo = 0;
     whole->mb_hi = s->mb_rows;
-    whole->judge_lo = top->judge_hi;
-    whole->judge_hi = bottom->judge_lo;
-    /* Each its share by the rows it judges. The rest is for those around the seam, the middle of the
-     * picture, with whatever the halves leave (join_parts): judged last, they would otherwise get nothing
-     * when both halves are badly damaged. (No overflow: see bk_most_work.) */
-    top->work_left = limit * top->judge_hi / s->rows;
-    bottom->work_left = limit * (bottom->judge_hi - bottom->judge_lo) / s->rows;
-    top->flagged = s->flagged;
-    top->let_go = s->let_go;
-    bottom->flagged = s->flagged + h * s->cols; /* each part has at most its own blocks in its lists */
-    bottom->let_go = s->let_go + h * s->cols;
+    top->work = bottom->work = whole->work = 0;
+    top->limited = bottom->limited = whole->limited = 0;
+    top->flagged = bottom->flagged = whole->flagged = 0;
+    top->work_left = s->work_limit * h / s->rows;
+    bottom->work_left = s->work_limit * (s->rows - h) / s->rows;
     top->timed = 1;
     bottom->timed = s->threads < 2;
     whole->timed = 1;
 }
 
-/* After the parts: their lists one after the other; the top part's last band is completed. */
-static void join_parts(bk_state *s) {
-    bk_part *top = &s->part[0], *bottom = &s->part[1], *whole = &s->whole;
-    memmove(s->flagged + top->flagged_count, bottom->flagged, sizeof(int32_t) * (size_t)bottom->flagged_count);
-    memmove(s->let_go + top->let_go_count, bottom->let_go, sizeof(int32_t) * (size_t)bottom->let_go_count);
-    whole->flagged = s->flagged;
-    whole->let_go = s->let_go;
-    whole->flagged_count = top->flagged_count + bottom->flagged_count;
-    whole->let_go_count = top->let_go_count + bottom->let_go_count;
-    whole->work_left = s->work_limit - top->work - bottom->work;
-    if (s->seam) {
-        band_steps(s, s->seam - 1);
-        measure_band(s, whole, s->seam - 1);
-    }
+static void swap_pictures(uint8_t **a, uint8_t **b) {
+    uint8_t *was = *a;
+    *a = *b;
+    *b = was;
+}
+
+static void swap_numbers(uint16_t **a, uint16_t **b) {
+    uint16_t *was = *a;
+    *a = *b;
+    *b = was;
+}
+
+/* The median of what following the motion leaves in the macroblocks, in steps. */
+static int typical_residual(const bk_state *s) {
+    enum { STEP = 16, STEPS = BK_GOOD_ENOUGH_TO / STEP };
+    const int mbs = s->mb_rows * s->mb_cols;
+    int count[STEPS + 1] = {0}, i, sum = 0;
+    for (i = 0; i < mbs; i++)
+        count[mini(s->residual[i] / STEP, STEPS)]++;
+    for (i = 0; i < STEPS && 2 * (sum += count[i]) < mbs; i++)
+        ;
+    return maxi(i * STEP, BK_GOOD_ENOUGH_FROM);
+}
+
+/* After the whole frame: add up what the parts did, and make this frame the past of the next. Returns how many units
+ * were repaired. */
+static int finish(bk_state *s) {
+    int k;
+    s->good_enough = typical_residual(s);
+    s->work = s->part[0].work + s->part[1].work;
+    s->limited = s->part[0].limited | s->part[1].limited;
+    for (k = 0; k < 3; k++)
+        swap_numbers(&s->activity[k], &s->activity_past[k]);
+    return s->part[0].flagged + s->part[1].flagged;
 }
 
 /* ---- public -------------------------------------------------------------------------------- */
@@ -1486,42 +2597,57 @@ static void *carve(arena *a, size_t bytes) {
     return a->base ? a->base + at : NULL;
 }
 
-/* Hand out the state's memory from `base`, or with NULL only count it. Returns the size. */
+/* How many numbers each table of a plane has: see block_at(). The last row may be read a little beyond its end. */
+static size_t table_size(const bk_state *s, int plane) { return (size_t)(s->rows + 2) * s->pitch[plane] + BK_LEAD; }
+
+/* Hand out the state's memory from `base`, which is on a 16-byte boundary, or with NULL only count it. Returns the size. */
 static size_t lay_out(bk_state *s, uint8_t *base) {
-    const size_t luma = (size_t)s->width * s->height, blocks = (size_t)s->rows * s->cols, mbs = (size_t)s->mb_rows * s->mb_cols;
-    const size_t left_right = (size_t)s->rows * (s->cols + 1), top_bottom = (size_t)(s->rows + 1) * s->cols;
+    const size_t small = (size_t)s->hw * s->hh, units = (size_t)s->rows * s->cols, mbs = (size_t)s->mb_rows * s->mb_cols;
     arena a = {base, 0};
     int i;
-    s->raw_luma = carve(&a, luma);
-    s->raw_chroma = carve(&a, luma / 2);
-    s->keep_luma = carve(&a, luma);
-    s->keep_chroma = carve(&a, luma / 2);
-    s->half = carve(&a, luma / 4);
-    s->half_past = carve(&a, luma / 4);
-    s->coarse_x = carve(&a, mbs);
-    s->coarse_y = carve(&a, mbs);
-    s->coarse_frame = carve(&a, mbs * sizeof(uint32_t));
-    s->walked = carve(&a, mbs);
+    for (i = 0; i < 2; i++) { /* the buffers first: small, and used all the time */
+        s->part[i].luma_buffer = carve(&a, (size_t)(BK_BLOCK + 2) * s->lw);
+        s->part[i].colour_buffer = carve(&a, (size_t)(BK_BLOCK / 2 + 2) * s->lw);
+    }
+    s->small = carve(&a, small);
+    s->small_colour = carve(&a, small / 2);
+    s->small_past = carve(&a, small);
+    s->small_past_colour = carve(&a, small / 2);
     s->motion_x = carve(&a, mbs);
     s->motion_y = carve(&a, mbs);
     s->motion_frame = carve(&a, mbs * sizeof(uint32_t));
     s->residual = carve(&a, mbs * sizeof(uint16_t));
-    s->border_step = carve(&a, blocks * sizeof(uint16_t));
-    s->colour_step = carve(&a, blocks * sizeof(uint16_t)); /* two grids of half the columns */
-    for (i = 0; i < 3; i++) {
-        s->left_right[i] = carve(&a, left_right * sizeof(uint16_t));
-        s->top_bottom[i] = carve(&a, top_bottom * sizeof(uint16_t)); /* the first and last rows (the picture's edges) stay 0 */
+    s->source_x = carve(&a, mbs);
+    s->source_y = carve(&a, mbs);
+    s->source_frame = carve(&a, mbs * sizeof(uint32_t));
+    for (i = 0; i < 3; i++) { /* the rows of top_bottom at the picture's edges stay 0 */
+        const size_t blocks = table_size(s, i);
+        s->left_right[i] = carve(&a, blocks * sizeof(uint16_t));
+        s->top_bottom[i] = carve(&a, blocks * sizeof(uint16_t));
+        s->activity[i] = carve(&a, blocks * sizeof(uint16_t));
+        s->activity_past[i] = carve(&a, blocks * sizeof(uint16_t));
+        s->age[i] = carve(&a, blocks);
+        s->score[i] = carve(&a, blocks * sizeof(int16_t));
+        s->apart[i] = carve(&a, blocks * sizeof(int16_t));
+        s->rough[i] = carve(&a, blocks * sizeof(int16_t));
+        s->level[i] = carve(&a, blocks * sizeof(int16_t));
     }
-    s->unexplained = carve(&a, blocks * sizeof(int32_t));
-    s->measured = carve(&a, blocks);
-    s->age = carve(&a, blocks);
-    s->broken = carve(&a, blocks);
-    s->seen = carve(&a, blocks);
-    s->distrust = carve(&a, blocks);
-    s->flagged = carve(&a, blocks * sizeof(int32_t));
-    s->flagged_before = carve(&a, blocks * sizeof(int32_t));
-    s->frontier = carve(&a, blocks * sizeof(int32_t));
-    s->let_go = carve(&a, blocks * sizeof(int32_t));
+    for (i = 0; i < 3; i++) {
+        const size_t cells = (size_t)s->cell_rows * s->cell_cols;
+        s->usual[i] = carve(&a, cells * sizeof(bk_usual));
+        s->part[0].cells[i] = carve(&a, (size_t)s->cell_cols * sizeof(bk_cell));
+        s->part[1].cells[i] = carve(&a, (size_t)s->cell_cols * sizeof(bk_cell));
+        s->totals[i] = carve(&a, (cells + s->cell_cols) * sizeof(bk_total));
+    }
+    s->damage = carve(&a, table_size(s, 1) * sizeof(uint16_t));
+    for (i = 0; i < 2; i++) { /* either part may be all of the picture, if that is too small to split */
+        const int bands = s->seam ? (i ? s->rows - s->seam : s->seam) : i ? 0 : s->rows;
+        s->part[i].open = carve(&a, ((size_t)bands * ((s->cols + BK_AT_ONCE - 1) / BK_AT_ONCE) * BK_GROUPS + 1) * sizeof(bk_open));
+    }
+    s->scene_dx = carve(&a, units);
+    s->scene_dy = carve(&a, units);
+    s->broken = carve(&a, units);
+    s->distrust = carve(&a, units);
     return a.used;
 }
 
@@ -1534,42 +2660,61 @@ static void claim(uint8_t *memory, size_t size) {
         page[at] = 0;
 }
 
-bk_state *bk_create(int width, int height) {
+/* The size as sent, 0 if the one shown cannot come from it. */
+static int sent(int size, bk_stretch stretch) {
+    const int group = stretch == BK_4_FOR_3 ? 4 : stretch == BK_3_FOR_2 ? 3 : 1;
+    return (size % group) ? 0 : stretch == BK_4_FOR_3 ? size / 4 * 3 : stretch == BK_3_FOR_2 ? size / 3 * 2 : size;
+}
+
+bk_state *bk_create(int width, int height, bk_stretch across, bk_stretch down) {
     bk_state *s;
     size_t size;
+    int lw, lh;
 
-    if (width < 2 * BK_MB || height < 2 * BK_MB || width > BK_MAX_SIZE || height > BK_MAX_SIZE ||
-        width % BK_MB || height % BK_BLOCK)
+    if (width < 2 * BK_MB || height < 2 * BK_MB || width > BK_MAX_SIZE || height > BK_MAX_SIZE || width % 2 || height % 2 ||
+        across < BK_AS_SENT || across > BK_3_FOR_2 || (down != BK_AS_SENT && down != BK_4_FOR_3))
+        return NULL;
+    lw = sent(width, across);
+    lh = sent(height, down);
+    if (lw < 6 * BK_MB || lw % BK_MB || lh < 2 * BK_MB)
         return NULL;
     s = (bk_state *)calloc(1, sizeof *s);
     if (!s)
         return NULL;
     s->width = width;
     s->height = height;
-    s->pairs = width / 2;
-    s->rows = height / BK_BLOCK;
-    s->cols = width / BK_BLOCK;
-    s->ccols = s->cols / 2;
-    s->hw = width / 2;
-    s->hh = height / 2;
-    s->mb_rows = (height + BK_MB - 1) / BK_MB;
-    s->mb_cols = width / BK_MB;
+    s->across = across;
+    s->down = down;
+    s->lw = lw;
+    s->rows = lh / BK_BLOCK;
+    s->cols = lw / BK_MB;
+    s->blocks = 2 * s->cols;
+    s->pitch[1] = s->pitch[2] = (s->cols + BK_AT_ONCE - 1) / BK_AT_ONCE * BK_AT_ONCE + BK_LEAD;
+    s->pitch[0] = 2 * (s->pitch[1] - BK_LEAD) + BK_LEAD;
+    s->hw = lw / 2;
+    s->hh = s->rows * (BK_BLOCK / 2);
+    s->mb_rows = (s->rows + 1) / 2;
+    s->mb_cols = s->cols;
+    s->cell_rows = (s->rows + BK_CELL - 1) / BK_CELL;
+    s->cell_cols = (s->cols + BK_CELL - 1) / BK_CELL;
     s->max_hold = BK_DEFAULT_MAX_HOLD;
-    s->frame = 1;
+    s->good_enough = BK_GOOD_ENOUGH_FROM;
+    s->frame = BK_HINT_FRAMES + 1;
     s->threads = 1;
     bk_set_work_limit(s, 0);
-    /* the seam: an even band (whole macroblock rows), so that the longer part is as short as can be
-     * (1080p: 68 bands above, 67 below), with room for the bands judged after */
-    s->seam = s->rows >= 4 * BK_JUDGE_LAG ? (s->rows + 3) / 4 * 2 : 0;
+    /* The seam: a whole number of macroblock rows, and where rows are stretched also of their groups, so
+     * that no row of the picture shown belongs to both parts. */
+    if (s->rows >= BK_SMALLEST_SPLIT)
+        s->seam = down == BK_4_FOR_3 ? (s->rows + 6) / 12 * 6 : (s->rows + 3) / 4 * 2;
 
     size = lay_out(s, NULL);
-    s->memory = calloc(1, size);
+    s->memory = calloc(1, size + 15); /* (on 32-bit systems it may begin on an 8-byte boundary) */
     if (!s->memory) {
         free(s);
         return NULL;
     }
     claim(s->memory, size);
-    lay_out(s, s->memory);
+    lay_out(s, (uint8_t *)s->memory + (-(uintptr_t)s->memory & 15));
     return s;
 }
 
@@ -1588,27 +2733,23 @@ void bk_destroy(bk_state *s) {
         pthread_mutex_destroy(&s->lock);
     }
 #endif
-#ifdef BK_STATS
-    {
-        int k;
-        for (k = 0; k < BK_STATS_KEPT; k++)
-            fprintf(stderr, "stat %-18s %10ld  per frame %9.1f\n", bk_stat_name[k], bk_stat[k], bk_stat[0] ? (double)bk_stat[k] / bk_stat[0] : 0.0);
-    }
-#endif
     free(s->memory);
     free(s);
 }
 
 void bk_reset(bk_state *s) {
-    size_t blocks = (size_t)s->rows * s->cols;
+    const size_t units = (size_t)s->rows * s->cols;
+    int i;
+    s->good_enough = BK_GOOD_ENOUGH_FROM;
     s->frame += BK_HINT_FRAMES + 1; /* the motion of earlier frames is no longer worth trying */
-    s->global_x = s->global_y = 0;
+    memset(&s->scene_x, 0, sizeof s->scene_x);
+    memset(&s->scene_y, 0, sizeof s->scene_y);
     s->work = s->limited = 0;
-    s->any_distrust = 0;
-    s->half_valid = 0;
-    s->flagged_count = s->flagged_before_count = s->let_go_count = 0;
-    memset(s->age, 0, blocks);
-    memset(s->distrust, 0, blocks);
+    s->past_valid = 0;
+    for (i = 0; i < 3; i++)
+        memset(s->age[i], 0, table_size(s, i));
+    memset(s->broken, 0, units);
+    memset(s->distrust, 0, units);
 }
 
 void bk_set_max_hold(bk_state *s, int frames) { s->max_hold = clampi(frames, 1, BK_LONGEST_HOLD); }
@@ -1622,16 +2763,22 @@ void bk_set_max_hold(bk_state *s, int frames) { s->max_hold = clampi(frames, 1, 
 
 static int create_worker(bk_state *s) {
     pthread_attr_t attr;
+#ifndef _WIN32
     sigset_t all, before;
+#endif
     int err = pthread_attr_init(&attr);
     if (err)
         return err;
     err = pthread_attr_setstacksize(&attr, BK_THREAD_STACK);
-    if (!err) { /* it inherits this: the application's signals are not for the library's thread */
+    if (!err) {
+#ifndef _WIN32 /* it inherits this: the application's signals are not for the library's thread */
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &before);
+#endif
         err = pthread_create(&s->worker, &attr, worker_main, s);
+#ifndef _WIN32
         pthread_sigmask(SIG_SETMASK, &before, NULL);
+#endif
     }
     pthread_attr_destroy(&attr);
     return err;
@@ -1675,11 +2822,8 @@ int bk_set_threads(bk_state *s, int threads) {
     return 1;
 }
 
-/* Every block compared by a guess and by its motion, and repaired; every macroblock's motion. (Small
- * enough to be multiplied by a number of rows.) */
-int bk_most_work(const bk_state *s) {
-    return s->rows * s->cols * (2 * BK_WORK_COMPARE + BK_WORK_REPAIR) + s->mb_rows * s->mb_cols * (BK_WORK_LOOK + BK_WORK_MOTION);
-}
+/* Every block judged and every unit repaired. */
+int bk_most_work(const bk_state *s) { return s->rows * s->cols * (BK_PER_UNIT * BK_WORK_JUDGE + BK_WORK_REPAIR); }
 
 void bk_set_work_limit(bk_state *s, int units) {
     const int plenty = 2 * bk_most_work(s); /* so that rounding leaves neither part short */
@@ -1690,61 +2834,62 @@ int bk_rows(const bk_state *s) { return s->rows; }
 int bk_cols(const bk_state *s) { return s->cols; }
 int bk_last_work(const bk_state *s) { return s->work; }
 int bk_last_limited(const bk_state *s) { return s->limited; }
+#ifdef BK_LOG
+int bk_log_size(void) { return BK_ALL + 3; }
+void bk_set_log(bk_state *s, int32_t *log) { s->log = log; }
+#endif
 
-/* Nothing to compare with: this frame only becomes the past. */
-static void take_first_frame(bk_state *s) {
-    int r;
-    bk_reset(s);
-    for (r = 0; r < s->rows; r++)
-        halve_rows(s->luma + (size_t)(r * BK_BLOCK) * s->ls, s->ls, s->width, BK_BLOCK / 2,
-                   s->half + (size_t)(r * BK_BLOCK / 2) * s->hw, NULL);
-}
-
-/* Both parts, on two threads or one after the other. */
-static void run_parts(bk_state *s) {
+/* One step with both parts, on two threads or one after the other; back when both are done. */
+static void run_step(bk_state *s, void (*step)(bk_state *s, bk_part *p)) {
 #ifdef BK_THREADS
     if (s->threads > 1) {
         pthread_mutex_lock(&s->lock);
+        s->step = step;
         s->job = 1;
         s->finished = 0;
         pthread_cond_signal(&s->wake);
         pthread_mutex_unlock(&s->lock);
-        run_part(s, &s->part[0]);
+        step(s, &s->part[0]);
         pthread_mutex_lock(&s->lock);
         BK_TIMED(14, "wait", while (!s->finished) pthread_cond_wait(&s->done, &s->lock));
         pthread_mutex_unlock(&s->lock);
         return;
     }
 #endif
-    run_part(s, &s->part[0]);
-    run_part(s, &s->part[1]);
+    step(s, &s->part[0]);
+    step(s, &s->part[1]);
 }
 
-/* Returns the number of blocks flagged. */
-static int judge_frame(bk_state *s) {
-    const size_t blocks = (size_t)s->rows * s->cols;
-    int flagged = 0, r;
-    s->frame++;
-    BK_COUNT(0);
-    memset(s->measured, BK_NOT_MEASURED, blocks);
-    memset(s->broken, 0, blocks);
+/* Nothing to compare with: this frame only becomes the past. */
+static void take_first_frame(bk_state *s) {
+    int k;
+    bk_reset(s);
     plan_parts(s);
-    prefetch_past(s, 0);
-    BK_TIMED(0, "global", estimate_global(s));
-    run_parts(s);
-    join_parts(s);
-    for (r = s->whole.judge_lo; r < s->whole.judge_hi; r++)
-        BK_TIMED(5, "judge", judge_band(s, &s->whole, r));
-    BK_TIMED(6, "runs", find_runs(s));
-    BK_TIMED(7, "finish", flagged = finish(s));
+    run_step(s, read_part);
+    for (k = 0; k < 3; k++)
+        swap_numbers(&s->activity[k], &s->activity_past[k]);
+}
+
+/* Returns the number of units repaired. */
+static int judge_frame(bk_state *s) {
+    int flagged = 0;
+    s->frame++;
+    memset(s->broken, 0, (size_t)s->rows * s->cols);
+    plan_parts(s);
+    BK_TIMED(1, "read", run_step(s, read_part));
+    BK_TIMED(0, "scene", estimate_scene(s));
+    BK_TIMED(3, "first", run_step(s, first_part));
+    BK_TIMED(15, "survey", survey(s));
+    BK_TIMED(4, "judge", run_step(s, judge_part));
+    BK_TIMED(5, "repair", run_step(s, repair_part));
+    BK_TIMED(6, "finish", flagged = finish(s));
     return flagged;
 }
 
 int bk_process_nv(bk_state *s, uint8_t *luma, int luma_stride, uint8_t *chroma, int chroma_stride,
                   const uint8_t *past_luma, int past_luma_stride, const uint8_t *past_chroma, int past_chroma_stride,
                   uint8_t *flags) {
-    const size_t blocks = (size_t)s->rows * s->cols;
-    const int first = !past_luma || !past_chroma || !s->half_valid;
+    const int first = !past_luma || !past_chroma || !s->past_valid;
     int flagged = 0;
 
     if (!luma || !chroma || luma_stride < s->width || chroma_stride < s->width ||
@@ -1762,13 +2907,10 @@ int bk_process_nv(bk_state *s, uint8_t *luma, int luma_stride, uint8_t *chroma, 
         take_first_frame(s);
     else
         flagged = judge_frame(s);
-    if (flags) {
-        if (first)
-            memset(flags, 0, blocks);
-        else
-            memcpy(flags, s->broken, blocks);
-    }
-    swap_pictures(&s->half, &s->half_past); /* this frame's half-size picture is the past of the next */
-    s->half_valid = 1;
+    if (flags)
+        memcpy(flags, s->broken, (size_t)s->rows * s->cols);
+    swap_pictures(&s->small, &s->small_past); /* this frame's small picture is the past of the next */
+    swap_pictures(&s->small_colour, &s->small_past_colour);
+    s->past_valid = 1;
     return flagged;
 }

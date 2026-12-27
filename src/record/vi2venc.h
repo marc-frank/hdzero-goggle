@@ -155,8 +155,9 @@ typedef struct
     int height;
     int fps;
     bool repairBreakup;     // repair link breakup in each frame before it is encoded (repair_pump.h)
-    int  repairDebug;       // these two: see repair_options in frame_repair.h
+    int  repairDebug;       // these three: see repair_options in frame_repair.h
     bool repairOsd;
+    int  repairRows;
 } ViParams_t;
 
 typedef struct

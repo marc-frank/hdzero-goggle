@@ -849,7 +849,7 @@ ERRORTYPE vi2venc_prepare(Vi2Venc_t* vv, ViParams_t* viParams, VencParams_t* veP
     vv->repairSink = REPAIR_PUMP_NO_SINK;
     if (vi2venc_repairWanted(viParams))
     {
-        repair_options options = {viParams->repairDebug, viParams->repairOsd};
+        repair_options options = {viParams->repairDebug, viParams->repairOsd, viParams->repairRows};
 
         vv->repairSink = repair_pump_attach(vv->viDev, &options);
         if (vv->repairSink == REPAIR_PUMP_NO_SINK)

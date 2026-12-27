@@ -18,15 +18,17 @@
 #define HOLD_MIN_FRAMES 8
 #define HOLD_MAX_FRAMES 60
 
-/* The work limit, in units (one is about 0.5 us on the goggles). What it starts with does not depend on
-   the size of the picture: a larger one has more time per frame, but its clean frames need all of that.
-   It never goes below what a clean frame takes for the looks at its busy places (up to 1/70 of the
-   most work, on real and made-up video): with less, that alone would use it up, and nothing would be
-   repaired but the top of the picture. */
-#define WORK_START  17500 /* enough for all but the worst breakup */
-#define LEAST_PART  64    /* the least is this part of the most: 2.4 ms at 1920x1080, 1.1 ms at 1280x720 */
-#define ALLOW_BELOW 87    /* percent of its budget: a frame that took less, and was cut short, may do more */
-#define CALM_FRAMES 20    /* so many frames that did not take too long for their work: allow more again, up to WORK_START */
+/* The work limit, in units. One takes about 1 us on the goggles, both cores at work: by the model, and
+   the budget finds its way if it is a third of that, or three times as much. */
+#define WORK_PER_US 1
+/* What it starts with, and returns to when things are calm: the work of a quarter of the period. A frame without
+   damage takes up to half, so the first frame of a burst of breakup stays within DANGER_PERCENT. */
+#define START_PERCENT 25
+/* It never goes below this part of the most: more than nearly every clean frame needs for the places it has to look at
+   more closely (measured on real video). */
+#define LEAST_PART  128
+#define SPARE_PART  32 /* so much of the budget unused, by a frame cut short: the next may do more */
+#define CALM_FRAMES 20 /* so many frames that did not take too long for their work: allow more again, up to the start */
 
 /* Strikes. A frame in danger is worth 2, any other takes 1 back. The second of two in a row that
    took longer than a whole frame period is worth 10: the pump falls behind the input. */
@@ -48,7 +50,7 @@ static int min_int(int a, int b) {
 
 /* The limit may not be 0: to the library that would be no limit at all. */
 static int start_limit(const repair_budget *b) {
-    return max_int(min_int(WORK_START, b->most_work), 1);
+    return max_int(min_int(repair_budget_period_us(b) * START_PERCENT / 100 * WORK_PER_US, b->most_work), 1);
 }
 
 static int least_work(const repair_budget *b) {
@@ -76,6 +78,7 @@ bool repair_budget_clock(repair_budget *b, uint64_t pts) {
     step_us = (int)step;
     if (b->period_us == 0) {
         b->period_us = step_us;
+        b->work_limit = start_limit(b);
         return true;
     }
     if (step_us > b->period_us * GAP_PERIODS) {
@@ -110,21 +113,29 @@ int repair_budget_max_hold(const repair_budget *b) {
     return min_int(max_int(HOLD_US / repair_budget_period_us(b), HOLD_MIN_FRAMES), HOLD_MAX_FRAMES);
 }
 
-/* An eighth more, up to `most`. (From a frame within ALLOW_BELOW of its budget that cannot lead to
-   one over it.) */
+/* An eighth more, up to `most`. */
 static void allow_more_work(repair_budget *b, int most) {
     if (b->work_limit < most)
         b->work_limit = min_int(b->work_limit + b->work_limit / 8 + 1, most);
     b->calm = 0;
 }
 
-/* The last frame took too long, and did more than the least work: allow less than it did, by as much as
-   it was over its budget and a bit more. That is not enough where much of its time was not work, but
-   then the next frame is over by less, and so on. */
+/* A frame that was cut short had this much time left: use a quarter of it (so that it does not
+   take too much even where a unit takes three times as long as thought), but no more than twice the work. */
+static void use_spare_time(repair_budget *b, int spare_us) {
+    b->work_limit = min_int(b->work_limit + min_int(spare_us * WORK_PER_US / 4 + 1, b->work_limit), b->most_work);
+    b->calm = 0;
+}
+
+/* The last frame took too long, and did more than the least work: allow less than it did, by the work of
+   the time it was over; and, should a unit take longer than thought, at least by as much as it was over its budget
+   and a bit more. */
 static void cut_work(repair_budget *b, const repair_cost *cost, int budget_us) {
     int fits = (int)((int64_t)cost->work * budget_us / cost->repair_us);
+    int without_the_rest = cost->work - (cost->repair_us - budget_us) * WORK_PER_US;
 
-    b->work_limit = max_int(fits - fits / 8, least_work(b));
+    b->work_limit = max_int(min_int(fits - fits / 8, without_the_rest), least_work(b));
+    b->calm = 0;
 }
 
 /*
@@ -151,9 +162,8 @@ int repair_budget_spent(repair_budget *b, const repair_cost *cost, int64_t now_u
 
     if (cost->repair_us > budget && cost->work > least_work(b)) {
         cut_work(b, cost, budget);
-        b->calm = 0;
-    } else if (cost->limited && cost->repair_us < budget / 100 * ALLOW_BELOW)
-        allow_more_work(b, b->most_work);
+    } else if (cost->limited && cost->repair_us < budget - budget / SPARE_PART)
+        use_spare_time(b, budget - cost->repair_us);
     else if (++b->calm >= CALM_FRAMES)
         allow_more_work(b, max_int(b->work_limit, start_limit(b)));
 
