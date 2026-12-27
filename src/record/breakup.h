@@ -53,7 +53,7 @@ void bk_destroy(bk_state *state);
  * Use after frames were skipped. */
 void bk_reset(bk_state *state);
 
-/* A frame was let go: it comes neither to bk_process_nv nor after it as the past. The next one is compared with the last that
+/* A frame was lost, or let go: it comes neither to bk_process_nv nor after it as the past. The next one is compared with the last that
  * did, and everything in it has moved further. Call it once for each; after more than a few in a row, bk_reset is better. */
 void bk_let_go(bk_state *state);
 
